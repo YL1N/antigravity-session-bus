@@ -1,0 +1,46 @@
+---
+name: session-bus
+description: >-
+  Cross-project conversation communication over the local session-bus plugin:
+  discover sessions across workspaces, inspect peer transcripts, register role
+  aliases, and directly wake or ask questions to any existing conversation in
+  any project via Sidecar agentapi push.
+---
+
+# Session Bus Usage Guide
+
+Use the MCP server `session-bus_session_bus`. The `Session Bus Router` Sidecar starts automatically with Antigravity and directly wakes target conversations across all projects via `agentapi send-message` (no per-session background listener needed when healthy; `bin/wait_inbox.py` and `PreInvocation` hook act as automatic fallback).
+
+## 1. Register Role Aliases (Optional)
+
+Bind memorable aliases to long-running hub or workspace conversations:
+
+```text
+register_alias(alias="docs", conversation_id="<your Conversation ID>", description="Shared documentation hub")
+```
+
+Send proactively from any project:
+
+```text
+send_session_message(
+  from_conversation_id="<your Conversation ID>",
+  to="docs",
+  subject="API schema changed",
+  message="...",
+  expect_reply=False
+)
+```
+
+## 2. Ask Another Project's Conversation a Question Mid-Task
+
+1. `list_sessions(query="<project or topic>")` -> find target `conversation_id`.
+2. Optional fast read (0 turns on target): `get_session(target="<id>", tail_messages=15)`.
+3. Direct cross-project Q&A (wakes the actual target conversation directly):
+   `ask_project_session(from_conversation_id="<your Conversation ID>", target="<id or alias>", question="<clear question>")`
+4. Collect answer:
+   - Call `wait_for_reply(msg_id="<msg_id>", timeout_seconds=18)` for a fast reply.
+   - If the peer takes longer, end your turn — when the peer calls `reply_message`, the Sidecar will automatically wake this conversation directly with the answer.
+
+## 3. Troubleshoot
+
+Call `bus_status()` to inspect Sidecar router health, `auto_listen_mode` (default `fallback`), aliases, and recent delivery statuses.

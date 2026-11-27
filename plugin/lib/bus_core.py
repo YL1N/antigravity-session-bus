@@ -1,0 +1,942 @@
+#!/usr/bin/env python3
+"""Shared storage, discovery, formatting, and safety logic for session-bus."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "session-bus"
+BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+_HISTORY_ENV = os.environ.get("SESSION_BUS_HISTORY_MAP", "").strip()
+NATIVE_HISTORY_PATH = Path(_HISTORY_ENV).expanduser() if _HISTORY_ENV else None
+
+UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+# Conservative secret patterns to prevent leaking credentials over the local bus.
+SECRET_PATTERNS = [
+    ("OpenAI/Anthropic-style key", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
+    ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b")),
+    ("Private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._-]{24,}\b")),
+    (
+        "Explicit credential assignment",
+        re.compile(
+            r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|password|passwd)\s*[:=]\s*['\"]?[A-Za-z0-9._/+=-]{18,}['\"]?"
+        ),
+    ),
+]
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def get_data_dir() -> Path:
+    override = os.environ.get("SESSION_BUS_DATA_DIR")
+    path = Path(override).expanduser() if override else DEFAULT_DATA_DIR
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def get_db_path() -> Path:
+    return get_data_dir() / "bus.sqlite"
+
+
+def connect_db() -> sqlite3.Connection:
+    db_path = get_db_path()
+    is_new = not db_path.exists()
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    if is_new:
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
+    _init_schema(conn)
+    return conn
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT DEFAULT '',
+            project_id TEXT DEFAULT '',
+            workspace_paths TEXT DEFAULT '[]',
+            cwd TEXT DEFAULT '',
+            transcript_path TEXT DEFAULT '',
+            run_state TEXT DEFAULT '',
+            summary TEXT DEFAULT '',
+            tags TEXT DEFAULT '[]',
+            source TEXT DEFAULT '',
+            updated_at TEXT DEFAULT '',
+            last_seen_at TEXT DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS aliases (
+            alias TEXT PRIMARY KEY,
+            conversation_id TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS messages (
+            msg_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            in_reply_to TEXT DEFAULT '',
+            from_conversation_id TEXT NOT NULL,
+            from_title TEXT DEFAULT '',
+            to_conversation_id TEXT NOT NULL,
+            to_title TEXT DEFAULT '',
+            subject TEXT DEFAULT '',
+            body TEXT NOT NULL,
+            expect_reply INTEGER DEFAULT 0,
+            hop_count INTEGER DEFAULT 0,
+            max_hops INTEGER DEFAULT 2,
+            priority TEXT DEFAULT 'normal',
+            delivery_mode TEXT DEFAULT 'auto',
+            idempotency_key TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'queued',
+            delivery_method TEXT DEFAULT '',
+            delivery_attempts INTEGER DEFAULT 0,
+            last_error TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            delivered_at TEXT DEFAULT '',
+            read_at TEXT DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_messages_to_status
+            ON messages (to_conversation_id, status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_messages_thread
+            ON messages (thread_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_messages_reply
+            ON messages (in_reply_to, created_at);
+        CREATE INDEX IF NOT EXISTS idx_messages_idem
+            ON messages (idempotency_key);
+
+        CREATE TABLE IF NOT EXISTS commands (
+            cmd_id TEXT PRIMARY KEY,
+            cmd_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued',
+            result_json TEXT DEFAULT '',
+            last_error TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS router_status (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            pid INTEGER DEFAULT 0,
+            started_at TEXT DEFAULT '',
+            last_heartbeat_at TEXT DEFAULT '',
+            agentapi_path TEXT DEFAULT '',
+            has_ls_api INTEGER DEFAULT 0,
+            ls_address TEXT DEFAULT '',
+            last_error TEXT DEFAULT '',
+            pushed_count INTEGER DEFAULT 0,
+            failed_count INTEGER DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS watchers (
+            conversation_id TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            mode TEXT DEFAULT 'inbox',
+            ppid INTEGER DEFAULT 0,
+            started_at TEXT NOT NULL,
+            last_heartbeat_at TEXT NOT NULL,
+            PRIMARY KEY (conversation_id, pid)
+        );
+
+        CREATE TABLE IF NOT EXISTS bus_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS auto_arm_state (
+            conversation_id TEXT PRIMARY KEY,
+            last_prompted_ts REAL NOT NULL
+        );
+        """
+    )
+    # Lightweight schema migration for existing DBs
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "parent_conversation_id" not in cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN parent_conversation_id TEXT DEFAULT ''")
+    wcols = {r["name"] for r in conn.execute("PRAGMA table_info(watchers)").fetchall()}
+    if "ppid" not in wcols:
+        conn.execute("ALTER TABLE watchers ADD COLUMN ppid INTEGER DEFAULT 0")
+    conn.execute(
+        "INSERT OR IGNORE INTO bus_settings (key, value) VALUES ('auto_listen_mode', 'fallback')"
+    )
+    conn.commit()
+
+
+def router_push_ready(conn: sqlite3.Connection) -> bool:
+    """Return True if the Sidecar router is alive and agentapi push is healthy."""
+    health = get_router_health(conn)
+    if not health.get("alive"):
+        return False
+    if not health.get("agentapi_path"):
+        return False
+    last_err = health.get("last_error") or ""
+    if "rc=-9" in last_err:
+        return False
+    return True
+
+
+def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM bus_settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO bus_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+    conn.commit()
+
+
+def should_prompt_auto_arm(conn: sqlite3.Connection, conversation_id: str, cooldown_seconds: float = 45.0) -> bool:
+    """Return True if this conversation should receive an auto-arm system instruction."""
+    mode = get_setting(conn, "auto_listen_mode", "fallback")
+    if mode == "off":
+        return False
+    if mode == "fallback" and router_push_ready(conn):
+        # Native Sidecar agentapi send-message wakes any conversation directly without idle watchers.
+        return False
+    if get_active_watchers(conn, conversation_id):
+        return False
+
+    row = conn.execute(
+        "SELECT title, tags, parent_conversation_id FROM sessions WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if row:
+        if row["parent_conversation_id"]:
+            return False
+        title = row["title"] or ""
+        if title.startswith("[Bus Helper]") or title.startswith("[session-bus"):
+            return False
+        try:
+            tags = json.loads(row["tags"] or "[]")
+        except ValueError:
+            tags = []
+        if "session-bus-helper" in tags or "session-bus-test" in tags:
+            return False
+
+    if mode == "hubs":
+        alias_row = conn.execute(
+            "SELECT 1 FROM aliases WHERE conversation_id = ? LIMIT 1", (conversation_id,)
+        ).fetchone()
+        if not alias_row:
+            return False
+
+    now_ts = time.time()
+    prev = conn.execute(
+        "SELECT last_prompted_ts FROM auto_arm_state WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+    if prev and (now_ts - float(prev["last_prompted_ts"])) < cooldown_seconds:
+        return False
+
+    conn.execute(
+        """
+        INSERT INTO auto_arm_state (conversation_id, last_prompted_ts) VALUES (?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET last_prompted_ts = excluded.last_prompted_ts
+        """,
+        (conversation_id, now_ts),
+    )
+    conn.commit()
+    return True
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def register_watcher(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    pid: int,
+    mode: str = "inbox",
+    ppid: int = 0,
+    replace_mode: bool = False,
+) -> None:
+    now = utc_now_iso()
+    if replace_mode:
+        conn.execute(
+            "DELETE FROM watchers WHERE conversation_id = ? AND mode = ? AND pid != ?",
+            (conversation_id, mode, pid),
+        )
+    conn.execute(
+        """
+        INSERT INTO watchers (conversation_id, pid, mode, ppid, started_at, last_heartbeat_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(conversation_id, pid) DO UPDATE SET
+            mode = excluded.mode,
+            ppid = CASE WHEN excluded.ppid > 0 THEN excluded.ppid ELSE watchers.ppid END,
+            last_heartbeat_at = excluded.last_heartbeat_at
+        """,
+        (conversation_id, pid, mode, ppid, now, now),
+    )
+    conn.commit()
+
+
+def is_watcher_registered(conn: sqlite3.Connection, conversation_id: str, pid: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM watchers WHERE conversation_id = ? AND pid = ? LIMIT 1",
+        (conversation_id, pid),
+    ).fetchone()
+    return row is not None
+
+
+def unregister_watcher(conn: sqlite3.Connection, conversation_id: str, pid: int) -> None:
+    conn.execute(
+        "DELETE FROM watchers WHERE conversation_id = ? AND pid = ?",
+        (conversation_id, pid),
+    )
+    conn.commit()
+
+
+def get_active_watchers(conn: sqlite3.Connection, conversation_id: str = "") -> list[dict]:
+    if conversation_id:
+        rows = conn.execute(
+            "SELECT * FROM watchers WHERE conversation_id = ?", (conversation_id,)
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM watchers ORDER BY last_heartbeat_at DESC").fetchall()
+    now_dt = datetime.now(timezone.utc)
+    active = []
+    stale = []
+    for row in rows:
+        d = dict(row)
+        fresh = False
+        try:
+            dt = datetime.strptime(d["last_heartbeat_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            fresh = (now_dt - dt).total_seconds() <= 20.0
+        except ValueError:
+            pass
+        ppid = int(d.get("ppid") or 0)
+        parent_ok = (ppid == 0) or (ppid > 1 and _pid_alive(ppid))
+        if fresh and _pid_alive(int(d["pid"])) and parent_ok:
+            active.append(d)
+        else:
+            stale.append((d["conversation_id"], int(d["pid"])))
+    if stale:
+        conn.executemany("DELETE FROM watchers WHERE conversation_id = ? AND pid = ?", stale)
+        conn.commit()
+    return active
+
+
+def detect_secret(text: str) -> str | None:
+    if not text:
+        return None
+    for label, pattern in SECRET_PATTERNS:
+        if pattern.search(text):
+            return label
+    return None
+
+
+def ls_api_available() -> bool:
+    return bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
+
+
+def call_conversation_service(method: str, body: dict, timeout: float = 4.0) -> dict | None:
+    address = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+    if not address or not csrf:
+        return None
+    url = f"http://{address}/product.v1.ConversationService/{method}"
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {}
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return None
+
+
+def sync_live_conversations(conn: sqlite3.Connection, include_archived: bool = False, max_pages: int = 3) -> int:
+    """Sync non-secret conversation metadata from ConversationService if available in env."""
+    if not ls_api_available():
+        return 0
+    synced = 0
+    page_token = ""
+    now = utc_now_iso()
+    for _ in range(max_pages):
+        req_body: dict = {"pageSize": 100, "includeArchived": include_archived}
+        if page_token:
+            req_body["pageToken"] = page_token
+        resp = call_conversation_service("ListConversations", req_body, timeout=3.0)
+        if not resp or "conversations" not in resp:
+            break
+        for conv in resp.get("conversations", []):
+            cid = conv.get("id")
+            if not cid:
+                continue
+            meta = conv.get("metadata") or {}
+            ann = conv.get("annotations") or {}
+            state = conv.get("state") or {}
+            title = (ann.get("title") or state.get("summary") or "").strip()
+            tags = list(dict.fromkeys((meta.get("tags") or []) + (ann.get("tags") or [])))
+            project_id = meta.get("projectId") or ""
+            parent_cid = meta.get("parentConversationId") or ""
+            run_state = state.get("runState") or ""
+            summary = (state.get("summary") or "")[:300]
+            updated_at = state.get("updateTime") or meta.get("createTime") or now
+            transcript_guess = str(BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl")
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    conversation_id, title, project_id, parent_conversation_id, transcript_path,
+                    run_state, summary, tags, source, updated_at, last_seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'conversation_service', ?, ?)
+                ON CONFLICT(conversation_id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
+                    project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE sessions.project_id END,
+                    parent_conversation_id = CASE WHEN excluded.parent_conversation_id != '' THEN excluded.parent_conversation_id ELSE sessions.parent_conversation_id END,
+                    transcript_path = CASE WHEN sessions.transcript_path = '' THEN excluded.transcript_path ELSE sessions.transcript_path END,
+                    run_state = excluded.run_state,
+                    summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE sessions.summary END,
+                    tags = excluded.tags,
+                    updated_at = excluded.updated_at,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (cid, title, project_id, parent_cid, transcript_guess, run_state, summary, json.dumps(tags, ensure_ascii=False), updated_at, now),
+            )
+            synced += 1
+        page_token = resp.get("nextPageToken") or ""
+        if not page_token:
+            break
+    if synced:
+        conn.commit()
+    return synced
+
+
+def upsert_hook_session(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    workspace_paths: list[str] | None = None,
+    cwd: str = "",
+    transcript_path: str = "",
+    project_id: str = "",
+    last_user_input: str = "",
+) -> None:
+    if not conversation_id:
+        return
+    now = utc_now_iso()
+    ws_json = json.dumps(workspace_paths or [], ensure_ascii=False)
+    summary_hint = (last_user_input or "").strip().replace("\n", " ")[:200]
+    conn.execute(
+        """
+        INSERT INTO sessions (
+            conversation_id, project_id, workspace_paths, cwd,
+            transcript_path, summary, source, updated_at, last_seen_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, 'hook', ?, ?)
+        ON CONFLICT(conversation_id) DO UPDATE SET
+            project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE sessions.project_id END,
+            workspace_paths = CASE WHEN excluded.workspace_paths != '[]' THEN excluded.workspace_paths ELSE sessions.workspace_paths END,
+            cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
+            transcript_path = CASE WHEN excluded.transcript_path != '' THEN excluded.transcript_path ELSE sessions.transcript_path END,
+            summary = CASE WHEN sessions.summary = '' AND excluded.summary != '' THEN excluded.summary ELSE sessions.summary END,
+            last_seen_at = excluded.last_seen_at
+        """,
+        (conversation_id, project_id, ws_json, cwd, transcript_path, summary_hint, now, now),
+    )
+    conn.commit()
+
+
+def _load_native_history_map() -> dict[str, dict]:
+    if NATIVE_HISTORY_PATH is None or not NATIVE_HISTORY_PATH.exists():
+        return {}
+    try:
+        raw = json.loads(NATIVE_HISTORY_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    items = raw if isinstance(raw, list) else raw.get("conversations", raw.get("sessions", []))
+    mapping: dict[str, dict] = {}
+    if isinstance(items, dict):
+        items = list(items.values())
+    if not isinstance(items, list):
+        return {}
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        cid = entry.get("nativeConversationId") or entry.get("conversationId") or entry.get("id")
+        if cid:
+            mapping[cid] = entry
+    return mapping
+
+
+def _extract_transcript_first_user(path: Path) -> str:
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as f:
+            for _ in range(15):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    step = json.loads(line)
+                except ValueError:
+                    continue
+                if step.get("source") == "USER_EXPLICIT" or step.get("type") == "USER_INPUT":
+                    content = step.get("content", "")
+                    if isinstance(content, str):
+                        m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+                        snippet = m.group(1) if m else content
+                        return snippet.strip().replace("\n", " ")[:180]
+    except OSError:
+        pass
+    return ""
+
+
+def get_aliases_map(conn: sqlite3.Connection) -> tuple[dict[str, dict], dict[str, list[str]]]:
+    by_alias: dict[str, dict] = {}
+    by_cid: dict[str, list[str]] = {}
+    for row in conn.execute("SELECT alias, conversation_id, description, updated_at FROM aliases ORDER BY alias"):
+        d = dict(row)
+        by_alias[d["alias"].lower()] = d
+        by_cid.setdefault(d["conversation_id"], []).append(d["alias"])
+    return by_alias, by_cid
+
+
+def list_all_sessions(
+    conn: sqlite3.Connection,
+    query: str = "",
+    project_id: str = "",
+    include_archived: bool = False,
+    limit: int = 30,
+) -> list[dict]:
+    sync_live_conversations(conn, include_archived=include_archived)
+    _, aliases_by_cid = get_aliases_map(conn)
+    native_map = _load_native_history_map()
+
+    merged: dict[str, dict] = {}
+    for row in conn.execute("SELECT * FROM sessions ORDER BY COALESCE(NULLIF(updated_at,''), last_seen_at) DESC"):
+        cid = row["conversation_id"]
+        try:
+            ws = json.loads(row["workspace_paths"] or "[]")
+        except ValueError:
+            ws = []
+        try:
+            tags = json.loads(row["tags"] or "[]")
+        except ValueError:
+            tags = []
+        merged[cid] = {
+            "conversation_id": cid,
+            "title": row["title"] or "",
+            "aliases": aliases_by_cid.get(cid, []),
+            "project_id": row["project_id"] or "",
+            "workspace_paths": ws,
+            "cwd": row["cwd"] or "",
+            "run_state": row["run_state"] or "",
+            "summary": row["summary"] or "",
+            "tags": tags,
+            "updated_at": row["updated_at"] or row["last_seen_at"] or "",
+            "source": row["source"] or "db",
+        }
+
+    # Supplement with local brain transcripts not yet in DB (bounded to recent 80).
+    if BRAIN_DIR.exists():
+        candidates = []
+        try:
+            for child in BRAIN_DIR.iterdir():
+                if not child.is_dir() or not UUID_RE.match(child.name):
+                    continue
+                tpath = child / ".system_generated" / "logs" / "transcript.jsonl"
+                if tpath.exists():
+                    try:
+                        mtime = tpath.stat().st_mtime
+                    except OSError:
+                        continue
+                    candidates.append((mtime, child.name, tpath))
+        except OSError:
+            pass
+        candidates.sort(reverse=True)
+        for mtime, cid, tpath in candidates[:80]:
+            nh = native_map.get(cid, {})
+            if cid in merged:
+                if not merged[cid]["title"] and nh.get("title"):
+                    merged[cid]["title"] = nh["title"]
+                if not merged[cid]["cwd"] and nh.get("cwd"):
+                    merged[cid]["cwd"] = nh["cwd"]
+                continue
+            ts = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            title = nh.get("title") or ""
+            summary = _extract_transcript_first_user(tpath)
+            merged[cid] = {
+                "conversation_id": cid,
+                "title": title or summary[:80],
+                "aliases": aliases_by_cid.get(cid, []),
+                "project_id": "",
+                "workspace_paths": [nh["cwd"]] if nh.get("cwd") else [],
+                "cwd": nh.get("cwd") or "",
+                "run_state": "",
+                "summary": summary,
+                "tags": [],
+                "updated_at": ts,
+                "source": "transcript_scan",
+            }
+
+    active_watchers = get_active_watchers(conn)
+    watching_cids = {w["conversation_id"] for w in active_watchers}
+
+    results = list(merged.values())
+    for r in results:
+        r["listening"] = r["conversation_id"] in watching_cids
+    if project_id:
+        results = [r for r in results if r["project_id"] == project_id]
+    if query:
+        q = query.lower().strip()
+        filtered = []
+        for r in results:
+            haystack = " ".join(
+                [
+                    r["conversation_id"],
+                    r["title"],
+                    " ".join(r["aliases"]),
+                    r["project_id"],
+                    r["cwd"],
+                    " ".join(r["workspace_paths"]),
+                    r["summary"],
+                    " ".join(r["tags"]),
+                ]
+            ).lower()
+            if q in haystack:
+                filtered.append(r)
+        results = filtered
+
+    results.sort(key=lambda r: (bool(r["aliases"]), r["updated_at"]), reverse=True)
+    return results[: max(1, min(limit, 100))]
+
+
+def resolve_target(conn: sqlite3.Connection, target: str) -> tuple[str, str]:
+    """Resolve alias, UUID, or unambiguous title fragment -> (conversation_id, display_title)."""
+    raw = (target or "").strip()
+    if not raw:
+        raise ValueError("target ('to') cannot be empty")
+    by_alias, _ = get_aliases_map(conn)
+    if raw.lower() in by_alias:
+        cid = by_alias[raw.lower()]["conversation_id"]
+        row = conn.execute("SELECT title FROM sessions WHERE conversation_id = ?", (cid,)).fetchone()
+        return cid, (row["title"] if row and row["title"] else raw)
+    if UUID_RE.match(raw):
+        row = conn.execute("SELECT title FROM sessions WHERE conversation_id = ?", (raw,)).fetchone()
+        return raw, (row["title"] if row and row["title"] else raw)
+    matches = list_all_sessions(conn, query=raw, limit=10)
+    exact = [m for m in matches if m["title"].lower() == raw.lower()]
+    if len(exact) == 1:
+        return exact[0]["conversation_id"], exact[0]["title"]
+    if len(matches) == 1:
+        return matches[0]["conversation_id"], matches[0]["title"] or matches[0]["conversation_id"]
+    if not matches:
+        raise ValueError(
+            f"No conversation found matching {raw!r}. Call list_sessions first or pass a conversation UUID."
+        )
+    options = [f"{m['title'] or '(untitled)'} ({m['conversation_id']})" for m in matches[:5]]
+    raise ValueError(
+        f"Ambiguous target {raw!r} matched {len(matches)} conversations: {', '.join(options)}. "
+        "Please pass the exact conversation_id or register an alias."
+    )
+
+
+def read_transcript_tail(conversation_id: str, tail_messages: int = 12, max_chars_each: int = 1500) -> list[dict]:
+    """Read recent user & assistant messages from Antigravity transcript.jsonl."""
+    tpath = BRAIN_DIR / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tpath.exists():
+        return []
+    try:
+        with tpath.open("rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            # Read at most last 4MB to stay fast.
+            f.seek(max(0, size - 4 * 1024 * 1024))
+            raw = f.read().decode("utf-8-sig", errors="replace")
+    except OSError:
+        return []
+    messages = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            step = json.loads(line)
+        except ValueError:
+            continue
+        source = step.get("source", "")
+        stype = step.get("type", "")
+        role = ""
+        text = ""
+        if source == "USER_EXPLICIT" or stype in ("USER_INPUT", "user"):
+            role = "user"
+            content = step.get("content", "")
+            if isinstance(content, str):
+                m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.S)
+                text = m.group(1).strip() if m else content.strip()
+        elif source == "MODEL" and stype in ("PLANNER_RESPONSE", "GENERIC"):
+            if step.get("tool_calls") or step.get("toolCalls"):
+                continue
+            content = step.get("content", "")
+            if isinstance(content, str) and content.strip():
+                # Skip raw tool output echoes often logged as GENERIC starting with Created At:
+                if stype == "GENERIC" and content.startswith("Created At:"):
+                    continue
+                role = "assistant"
+                text = content.strip()
+        elif stype == "assistant":
+            blocks = step.get("message", {}).get("content", [])
+            parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+            joined = "\n".join(p for p in parts if p).strip()
+            if joined:
+                role = "assistant"
+                text = joined
+        if role and text:
+            if len(text) > max_chars_each:
+                text = text[:max_chars_each] + "\n...[truncated]"
+            messages.append(
+                {
+                    "step_index": step.get("step_index"),
+                    "role": role,
+                    "created_at": step.get("created_at", ""),
+                    "text": text,
+                }
+            )
+    return messages[-max(1, min(tail_messages, 50)) :]
+
+
+def format_cross_session_prompt(msg: dict) -> str:
+    """Format a pushed cross-session message safely (never starts with '-')."""
+    sender_label = msg["from_title"] or msg["from_conversation_id"]
+    expect_reply = bool(msg["expect_reply"])
+    hop = int(msg["hop_count"])
+    max_hops = int(msg["max_hops"])
+    lines = [
+        f"[SESSION-BUS MESSAGE | msg_id={msg['msg_id']} | thread_id={msg['thread_id']}]",
+        f"From: {sender_label} (conversation_id: {msg['from_conversation_id']})",
+    ]
+    if msg.get("in_reply_to"):
+        lines.append(f"In-Reply-To: {msg['in_reply_to']}")
+    if msg.get("subject"):
+        lines.append(f"Subject: {msg['subject']}")
+    lines.append(
+        f"Expect-Reply: {'YES' if expect_reply else 'NO'} | Hop: {hop}/{max_hops} | Sent-At: {msg['created_at']}"
+    )
+    lines.append("")
+    lines.append(msg["body"])
+    lines.append("")
+    lines.append("--- Session-Bus Handling Instructions ---")
+    lines.append(
+        f"1. Mark handled if appropriate via `ack_message(msg_id={msg['msg_id']!r})`."
+    )
+    if expect_reply and hop < max_hops:
+        lines.append(
+            f"2. Reply back to the sender using `reply_message(in_reply_to={msg['msg_id']!r}, "
+            f"from_conversation_id='<YOUR_CONVERSATION_ID>', message='<your concise answer>', expect_reply=False)`."
+        )
+    else:
+        lines.append(
+            "2. No automatic reply is requested (or hop limit reached). Handle the information locally "
+            "and do NOT send a courtesy/acknowledgment-only message back."
+        )
+    lines.append("3. Never send API keys, passwords, or secrets over session-bus.")
+    return "\n".join(lines)
+
+
+def get_router_health(conn: sqlite3.Connection) -> dict:
+    row = conn.execute("SELECT * FROM router_status WHERE id = 1").fetchone()
+    if not row:
+        return {
+            "alive": False,
+            "reason": "Sidecar router has never started yet. Enable 'Session Bus Router' in Antigravity.",
+        }
+    info = dict(row)
+    alive = False
+    age_seconds = None
+    if info.get("last_heartbeat_at"):
+        try:
+            dt = datetime.strptime(info["last_heartbeat_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            age_seconds = round((datetime.now(timezone.utc) - dt).total_seconds(), 1)
+            alive = age_seconds <= 15.0
+        except ValueError:
+            pass
+    info["alive"] = alive
+    info["heartbeat_age_seconds"] = age_seconds
+    return info
+
+
+def enqueue_message(
+    conn: sqlite3.Connection,
+    from_conversation_id: str,
+    to: str,
+    message: str,
+    subject: str = "",
+    expect_reply: bool = False,
+    max_hops: int = 2,
+    priority: str = "normal",
+    delivery_mode: str = "auto",
+    idempotency_key: str = "",
+    in_reply_to: str = "",
+    thread_id: str = "",
+    hop_count: int = 0,
+) -> dict:
+    if not from_conversation_id or not from_conversation_id.strip():
+        raise ValueError("from_conversation_id is required (pass your own Conversation ID).")
+    if not message or not message.strip():
+        raise ValueError("message body cannot be empty.")
+    secret_hit = detect_secret(message) or detect_secret(subject)
+    if secret_hit:
+        raise ValueError(
+            f"Blocked: message appears to contain sensitive credential ({secret_hit}). "
+            "Never send API keys, tokens, or passwords through session-bus."
+        )
+
+    delivery_mode = delivery_mode if delivery_mode in {"auto", "push", "inbox"} else "auto"
+    priority = priority if priority in {"low", "normal", "high"} else "normal"
+    max_hops = max(0, min(int(max_hops), 4))
+    if hop_count > max_hops:
+        raise ValueError(
+            f"Loop guard: hop_count ({hop_count}) exceeds max_hops ({max_hops}). "
+            "Stop replying automatically to prevent an infinite ping-pong loop."
+        )
+
+    to_cid, to_title = resolve_target(conn, to)
+    if to_cid == from_conversation_id:
+        raise ValueError("Cannot send a cross-session message to the same conversation.")
+
+    # Idempotency check
+    if idempotency_key:
+        existing = conn.execute(
+            "SELECT * FROM messages WHERE idempotency_key = ? LIMIT 1",
+            (idempotency_key,),
+        ).fetchone()
+        if existing:
+            return {"deduplicated": True, **dict(existing)}
+
+    # Simple 10-second duplicate suppression
+    recent = conn.execute(
+        """
+        SELECT * FROM messages
+        WHERE from_conversation_id = ? AND to_conversation_id = ? AND body = ?
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        (from_conversation_id, to_cid, message),
+    ).fetchone()
+    if recent:
+        try:
+            dt = datetime.strptime(recent["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - dt).total_seconds() <= 10.0:
+                return {"deduplicated": True, **dict(recent)}
+        except ValueError:
+            pass
+
+    # Rate limit: max 12 messages per 60s between the same pair
+    cutoff = datetime.fromtimestamp(time.time() - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    count_row = conn.execute(
+        """
+        SELECT COUNT(*) AS cnt FROM messages
+        WHERE from_conversation_id = ? AND to_conversation_id = ? AND created_at >= ?
+        """,
+        (from_conversation_id, to_cid, cutoff),
+    ).fetchone()
+    if count_row and count_row["cnt"] >= 12:
+        raise ValueError("Rate limit exceeded: >12 messages/min between the same conversation pair.")
+
+    from_row = conn.execute(
+        "SELECT title FROM sessions WHERE conversation_id = ?", (from_conversation_id,)
+    ).fetchone()
+    from_title = from_row["title"] if from_row and from_row["title"] else ""
+
+    now = utc_now_iso()
+    msg_id = "msg_" + uuid.uuid4().hex[:12]
+    tid = thread_id or ("thr_" + uuid.uuid4().hex[:10])
+    push_ready = router_push_ready(conn)
+    target_listening = bool(get_active_watchers(conn, to_cid))
+    if delivery_mode == "inbox":
+        initial_status = "inbox_only"
+    elif delivery_mode == "push" or push_ready:
+        initial_status = "queued"
+    elif target_listening:
+        initial_status = "queued_watcher"
+    else:
+        initial_status = "queued"
+
+    conn.execute(
+        """
+        INSERT INTO messages (
+            msg_id, thread_id, in_reply_to, from_conversation_id, from_title,
+            to_conversation_id, to_title, subject, body, expect_reply,
+            hop_count, max_hops, priority, delivery_mode, idempotency_key,
+            status, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            msg_id,
+            tid,
+            in_reply_to,
+            from_conversation_id,
+            from_title,
+            to_cid,
+            to_title,
+            subject,
+            message,
+            1 if expect_reply else 0,
+            hop_count,
+            max_hops,
+            priority,
+            delivery_mode,
+            idempotency_key,
+            initial_status,
+            now,
+            now,
+        ),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM messages WHERE msg_id = ?", (msg_id,)).fetchone()
+    result = dict(row)
+    result["target_listening"] = bool(get_active_watchers(conn, to_cid))
+    result["router_health"] = get_router_health(conn)
+    return result

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "session_bus": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/server/bus_mcp.py"
+      ]
+    }
+  }
+}

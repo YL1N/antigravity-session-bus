@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Zero-dependency JSON-RPC 2.0 stdio MCP server for session-bus."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import time
+import uuid
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
+
+import bus_core  # noqa: E402
+
+
+TOOLS = [
+    {
+        "name": "bus_status",
+        "description": (
+            "Inspect session-bus health: auto_listen_mode, active instant watchers, "
+            "Sidecar router heartbeat, registered aliases, and recent message delivery statuses."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "recent_limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+            },
+        },
+    },
+    {
+        "name": "configure_bus",
+        "description": (
+            "Configure session-bus listener fallback behavior. "
+            "auto_listen_mode: 'fallback' (default: rely on native Sidecar agentapi direct wakeup with zero idle watchers; "
+            "auto-arm wait_inbox.py only if Sidecar/agentapi becomes unavailable), "
+            "'all' (always auto-arm wait_inbox.py in top-level sessions), 'hubs', or 'off'."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "auto_listen_mode": {"type": "string", "enum": ["fallback", "all", "hubs", "off"]},
+            },
+            "required": ["auto_listen_mode"],
+        },
+    },
+    {
+        "name": "list_sessions",
+        "description": (
+            "List Antigravity conversations across ALL projects with their conversation_id, "
+            "title, aliases, project_id, workspace path, listening status, run_state, and summary."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "query": {"type": "string", "description": "Optional substring filter on title, alias, cwd, summary, or ID."},
+                "project_id": {"type": "string", "description": "Optional projectId filter."},
+                "include_archived": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+            },
+        },
+    },
+    {
+        "name": "register_alias",
+        "description": (
+            "Bind a short memorable alias (e.g. 'ops', 'docs', 'plugins') to a conversation_id "
+            "so any conversation in any project can address it by alias."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "alias": {"type": "string", "minLength": 1, "maxLength": 64},
+                "conversation_id": {"type": "string", "minLength": 8},
+                "description": {"type": "string", "default": ""},
+            },
+            "required": ["alias", "conversation_id"],
+        },
+    },
+    {
+        "name": "get_session",
+        "description": (
+            "Inspect a target conversation (by UUID, alias, or unambiguous title): metadata, "
+            "run_state, and recent user/assistant messages from its transcript."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "target": {"type": "string", "description": "conversation_id, alias, or unambiguous title."},
+                "tail_messages": {"type": "integer", "minimum": 0, "maximum": 30, "default": 10},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "send_session_message",
+        "description": (
+            "Send a cross-project message to another existing Antigravity conversation. "
+            "Wakes listening targets in ~0.5s via background watcher, attempts Sidecar push when available, "
+            "and always falls back to PreInvocation hook injection."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "from_conversation_id": {
+                    "type": "string",
+                    "description": "Your own Conversation ID (from <user_information>).",
+                },
+                "to": {
+                    "type": "string",
+                    "description": "Target conversation_id, alias (e.g. 'ops', 'docs', 'plugins'), or unambiguous title.",
+                },
+                "message": {"type": "string", "minLength": 1},
+                "subject": {"type": "string", "default": ""},
+                "expect_reply": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true when asking a question and expecting the target to call reply_message.",
+                },
+                "max_hops": {"type": "integer", "minimum": 0, "maximum": 4, "default": 2},
+                "priority": {"type": "string", "enum": ["low", "normal", "high"], "default": "normal"},
+                "delivery_mode": {
+                    "type": "string",
+                    "enum": ["auto", "push", "inbox"],
+                    "default": "auto",
+                    "description": "'auto': instant watcher / Sidecar push + hook fallback; 'inbox': passive mailbox only.",
+                },
+                "idempotency_key": {"type": "string", "default": ""},
+            },
+            "required": ["from_conversation_id", "to", "message"],
+        },
+    },
+    {
+        "name": "reply_message",
+        "description": (
+            "Reply to a received cross-session message by msg_id. Automatically routes back "
+            "to the original sender with thread continuity and anti-loop hop tracking."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "in_reply_to": {"type": "string", "description": "Original msg_id being answered."},
+                "from_conversation_id": {"type": "string", "description": "Your own Conversation ID."},
+                "message": {"type": "string", "minLength": 1},
+                "expect_reply": {"type": "boolean", "default": False},
+            },
+            "required": ["in_reply_to", "from_conversation_id", "message"],
+        },
+    },
+    {
+        "name": "check_inbox",
+        "description": "Read messages addressed to a conversation (defaults to unread/pending messages).",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "conversation_id": {"type": "string", "description": "Target conversation_id or alias."},
+                "include_read": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+            },
+            "required": ["conversation_id"],
+        },
+    },
+    {
+        "name": "ack_message",
+        "description": "Mark a cross-session message as read/handled.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "msg_id": {"type": "string", "minLength": 1},
+            },
+            "required": ["msg_id"],
+        },
+    },
+    {
+        "name": "wait_for_reply",
+        "description": (
+            "Wait up to 20 seconds for a reply to msg_id and report delivery status of msg_id. "
+            "If the target is still working, end your turn and let your background watcher wake you when the reply arrives."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "msg_id": {"type": "string", "minLength": 1},
+                "timeout_seconds": {"type": "number", "minimum": 0, "maximum": 20, "default": 15},
+            },
+            "required": ["msg_id"],
+        },
+    },
+    {
+        "name": "start_session",
+        "description": (
+            "Create a brand-new Antigravity conversation in a specified project with an initial prompt. "
+            "Uses ConversationService directly if available, otherwise delegates to the Sidecar."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "project_id": {"type": "string", "default": ""},
+                "title": {"type": "string", "default": ""},
+                "prompt": {"type": "string", "minLength": 1},
+                "tags": {"type": "array", "items": {"type": "string"}, "default": []},
+                "model": {"type": "string", "default": "flash"},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "ask_project_session",
+        "description": (
+            "Ask a question about another project's conversation and guarantee an active answer "
+            "even if the target conversation is asleep and not listening yet. "
+            "If the target is actively listening (wait_inbox.py), delivers directly to it (~0.5s); "
+            "otherwise spawns a lightweight cross-project helper inside the target's projectId "
+            "that reads the target conversation's transcript + workspace files and calls reply_message back."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "from_conversation_id": {"type": "string", "description": "Your own Conversation ID."},
+                "target": {"type": "string", "description": "Target conversation_id, alias, or unambiguous title."},
+                "question": {"type": "string", "minLength": 1},
+                "subject": {"type": "string", "default": ""},
+                "model": {"type": "string", "default": "flash"},
+                "force_spawn_helper": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Always spawn a helper in the target project even if target is listening.",
+                },
+            },
+            "required": ["from_conversation_id", "target", "question"],
+        },
+    },
+]
+
+
+def handle_tool(name: str, args: dict) -> dict:
+    conn = bus_core.connect_db()
+    try:
+        if name == "bus_status":
+            recent_limit = int(args.get("recent_limit", 10))
+            counts = {
+                row["status"]: row["cnt"]
+                for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM messages GROUP BY status")
+            }
+            recent = [
+                {
+                    "msg_id": r["msg_id"],
+                    "from": r["from_title"] or r["from_conversation_id"],
+                    "to": r["to_title"] or r["to_conversation_id"],
+                    "status": r["status"],
+                    "delivery_method": r["delivery_method"],
+                    "attempts": r["delivery_attempts"],
+                    "last_error": r["last_error"],
+                    "created_at": r["created_at"],
+                    "delivered_at": r["delivered_at"],
+                }
+                for r in conn.execute(
+                    "SELECT * FROM messages ORDER BY created_at DESC LIMIT ?", (recent_limit,)
+                )
+            ]
+            aliases = [
+                dict(r) for r in conn.execute("SELECT alias, conversation_id, description FROM aliases ORDER BY alias")
+            ]
+            return {
+                "db_path": str(bus_core.get_db_path()),
+                "auto_listen_mode": bus_core.get_setting(conn, "auto_listen_mode", "all"),
+                "mcp_has_ls_api": bus_core.ls_api_available(),
+                "router": bus_core.get_router_health(conn),
+                "active_watchers": bus_core.get_active_watchers(conn),
+                "message_counts": counts,
+                "aliases": aliases,
+                "recent_messages": recent,
+            }
+
+        if name == "configure_bus":
+            mode = args["auto_listen_mode"]
+            bus_core.set_setting(conn, "auto_listen_mode", mode)
+            return {"auto_listen_mode": mode}
+
+        if name == "list_sessions":
+            sessions = bus_core.list_all_sessions(
+                conn,
+                query=args.get("query", ""),
+                project_id=args.get("project_id", ""),
+                include_archived=bool(args.get("include_archived", False)),
+                limit=int(args.get("limit", 25)),
+            )
+            return {"count": len(sessions), "sessions": sessions}
+
+        if name == "register_alias":
+            alias = args["alias"].strip().lower()
+            cid = args["conversation_id"].strip()
+            if not bus_core.UUID_RE.match(cid):
+                raise ValueError(f"conversation_id must be a valid UUID, got: {cid!r}")
+            now = bus_core.utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO aliases (alias, conversation_id, description, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(alias) DO UPDATE SET
+                    conversation_id = excluded.conversation_id,
+                    description = excluded.description,
+                    updated_at = excluded.updated_at
+                """,
+                (alias, cid, args.get("description", ""), now),
+            )
+            conn.commit()
+            return {"alias": alias, "conversation_id": cid, "updated_at": now}
+
+        if name == "get_session":
+            cid, title = bus_core.resolve_target(conn, args["target"])
+            bus_core.sync_live_conversations(conn)
+            row = conn.execute("SELECT * FROM sessions WHERE conversation_id = ?", (cid,)).fetchone()
+            _, aliases_by_cid = bus_core.get_aliases_map(conn)
+            tail_n = int(args.get("tail_messages", 10))
+            tail = bus_core.read_transcript_tail(cid, tail_messages=tail_n) if tail_n > 0 else []
+            return {
+                "conversation_id": cid,
+                "title": (row["title"] if row and row["title"] else title),
+                "aliases": aliases_by_cid.get(cid, []),
+                "project_id": row["project_id"] if row else "",
+                "cwd": row["cwd"] if row else "",
+                "run_state": row["run_state"] if row else "",
+                "listening": bool(bus_core.get_active_watchers(conn, cid)),
+                "updated_at": row["updated_at"] if row else "",
+                "recent_messages": tail,
+            }
+
+        if name == "send_session_message":
+            return bus_core.enqueue_message(
+                conn,
+                from_conversation_id=args["from_conversation_id"],
+                to=args["to"],
+                message=args["message"],
+                subject=args.get("subject", ""),
+                expect_reply=bool(args.get("expect_reply", False)),
+                max_hops=int(args.get("max_hops", 2)),
+                priority=args.get("priority", "normal"),
+                delivery_mode=args.get("delivery_mode", "auto"),
+                idempotency_key=args.get("idempotency_key", ""),
+            )
+
+        if name == "reply_message":
+            orig = conn.execute(
+                "SELECT * FROM messages WHERE msg_id = ?", (args["in_reply_to"],)
+            ).fetchone()
+            if not orig:
+                raise ValueError(f"Unknown in_reply_to msg_id: {args['in_reply_to']!r}")
+            now = bus_core.utc_now_iso()
+            conn.execute(
+                "UPDATE messages SET read_at = COALESCE(NULLIF(read_at,''), ?), updated_at = ? WHERE msg_id = ?",
+                (now, now, orig["msg_id"]),
+            )
+            conn.commit()
+            return bus_core.enqueue_message(
+                conn,
+                from_conversation_id=args["from_conversation_id"],
+                to=orig["from_conversation_id"],
+                message=args["message"],
+                subject=f"Re: {orig['subject']}" if orig["subject"] else "",
+                expect_reply=bool(args.get("expect_reply", False)),
+                max_hops=int(orig["max_hops"]),
+                in_reply_to=orig["msg_id"],
+                thread_id=orig["thread_id"],
+                hop_count=int(orig["hop_count"]) + 1,
+            )
+
+        if name == "check_inbox":
+            cid, _ = bus_core.resolve_target(conn, args["conversation_id"])
+            include_read = bool(args.get("include_read", False))
+            limit = int(args.get("limit", 20))
+            if include_read:
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE to_conversation_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (cid, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE to_conversation_id = ? AND (read_at = '' OR read_at IS NULL)
+                    ORDER BY created_at ASC LIMIT ?
+                    """,
+                    (cid, limit),
+                ).fetchall()
+            return {"conversation_id": cid, "count": len(rows), "messages": [dict(r) for r in rows]}
+
+        if name == "ack_message":
+            now = bus_core.utc_now_iso()
+            cur = conn.execute(
+                "UPDATE messages SET read_at = ?, updated_at = ? WHERE msg_id = ?",
+                (now, now, args["msg_id"]),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                raise ValueError(f"Unknown msg_id: {args['msg_id']!r}")
+            return {"msg_id": args["msg_id"], "read_at": now}
+
+        if name == "wait_for_reply":
+            msg_id = args["msg_id"]
+            timeout = max(0.0, min(20.0, float(args.get("timeout_seconds", 15.0))))
+            deadline = time.monotonic() + timeout
+            while True:
+                orig = conn.execute("SELECT * FROM messages WHERE msg_id = ?", (msg_id,)).fetchone()
+                if not orig:
+                    raise ValueError(f"Unknown msg_id: {msg_id!r}")
+                replies = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM messages WHERE in_reply_to = ? ORDER BY created_at ASC",
+                        (msg_id,),
+                    ).fetchall()
+                ]
+                if replies:
+                    return {
+                        "replied": True,
+                        "original_status": orig["status"],
+                        "replies": replies,
+                    }
+                if time.monotonic() >= deadline:
+                    return {
+                        "replied": False,
+                        "original_status": orig["status"],
+                        "delivery_method": orig["delivery_method"],
+                        "last_error": orig["last_error"],
+                        "router": bus_core.get_router_health(conn),
+                    }
+                time.sleep(0.5)
+
+        if name == "start_session":
+            secret_hit = bus_core.detect_secret(args["prompt"])
+            if secret_hit:
+                raise ValueError(f"Blocked: prompt appears to contain credential ({secret_hit}).")
+            payload = {
+                "title": args.get("title", ""),
+                "model": args.get("model", "flash"),
+                "tags": args.get("tags", []),
+                "prompt": [{"text": args["prompt"]}],
+            }
+            if args.get("project_id"):
+                payload["projectId"] = args["project_id"]
+            resp = bus_core.call_conversation_service("CreateConversation", payload, timeout=8.0)
+            if resp and "conversation" in resp:
+                bus_core.sync_live_conversations(conn)
+                return {"created": True, "via": "conversation_service", "conversation": resp["conversation"]}
+            cmd_id = "cmd_" + uuid.uuid4().hex[:12]
+            now = bus_core.utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO commands (cmd_id, cmd_type, payload_json, status, created_at, updated_at)
+                VALUES (?, 'new_conversation', ?, 'queued', ?, ?)
+                """,
+                (cmd_id, json.dumps(args, ensure_ascii=False), now, now),
+            )
+            conn.commit()
+            return {
+                "created": False,
+                "queued": True,
+                "cmd_id": cmd_id,
+                "via": "sidecar_queue",
+                "router": bus_core.get_router_health(conn),
+            }
+
+        if name == "ask_project_session":
+            secret_hit = bus_core.detect_secret(args["question"]) or bus_core.detect_secret(args.get("subject", ""))
+            if secret_hit:
+                raise ValueError(f"Blocked: question appears to contain credential ({secret_hit}).")
+            bus_core.sync_live_conversations(conn)
+            to_cid, to_title = bus_core.resolve_target(conn, args["target"])
+            watchers = bus_core.get_active_watchers(conn, to_cid)
+            push_ready = bus_core.router_push_ready(conn)
+            if (watchers or push_ready) and not bool(args.get("force_spawn_helper", False)):
+                enq = bus_core.enqueue_message(
+                    conn,
+                    from_conversation_id=args["from_conversation_id"],
+                    to=to_cid,
+                    subject=args.get("subject", ""),
+                    message=args["question"],
+                    expect_reply=True,
+                    delivery_mode="auto",
+                )
+                return {
+                    "mode": "direct_watcher" if watchers else "direct_agentapi_push",
+                    "msg_id": enq["msg_id"],
+                    "target_conversation_id": to_cid,
+                    "target_title": to_title,
+                    "status": enq["status"],
+                    "hint": (
+                        "Target conversation itself is being woken directly (~1-2s). "
+                        "Call wait_for_reply(msg_id, timeout_seconds=18) for a fast answer, or end your turn "
+                        "and the router will wake this conversation directly when the peer calls reply_message."
+                    ),
+                }
+
+            enq = bus_core.enqueue_message(
+                conn,
+                from_conversation_id=args["from_conversation_id"],
+                to=to_cid,
+                subject=args.get("subject", ""),
+                message=args["question"],
+                expect_reply=True,
+                delivery_mode="inbox",
+            )
+            row = conn.execute("SELECT project_id, title, cwd FROM sessions WHERE conversation_id = ?", (to_cid,)).fetchone()
+            target_project_id = row["project_id"] if row else ""
+            helper_prompt = (
+                f"[SESSION-BUS CROSS-PROJECT HELPER | msg_id={enq['msg_id']}]\n"
+                f"You were spawned on behalf of conversation `{args['from_conversation_id']}` to answer "
+                f"a question about peer conversation `{to_title}` (`{to_cid}`) in this project.\n\n"
+                f"Question:\n{args['question']}\n\n"
+                f"Instructions:\n"
+                f"1. Call `session-bus_session_bus` tool `get_session(target={to_cid!r}, tail_messages=20)` "
+                f"to read the peer conversation's latest context, and inspect local workspace files read-only if needed.\n"
+                f"2. Do NOT modify any project files.\n"
+                f"3. Send your concise, evidence-backed answer back to the caller using `session-bus_session_bus` tool "
+                f"`reply_message(in_reply_to={enq['msg_id']!r}, from_conversation_id='<YOUR_CONVERSATION_ID>', "
+                f"message='<your answer>', expect_reply=False)`.\n"
+                f"4. Never include API keys, tokens, or secrets in your reply."
+            )
+            cs_body = {
+                "title": f"[Bus Helper] Re: {to_title[:36]}",
+                "model": args.get("model", "flash"),
+                "tags": ["session-bus-helper"],
+                "prompt": [{"text": helper_prompt}],
+            }
+            if target_project_id:
+                cs_body["projectId"] = target_project_id
+            resp = bus_core.call_conversation_service("CreateConversation", cs_body, timeout=10.0)
+            if resp and "conversation" in resp:
+                return {
+                    "mode": "spawned_project_helper",
+                    "msg_id": enq["msg_id"],
+                    "target_conversation_id": to_cid,
+                    "target_project_id": target_project_id,
+                    "helper_conversation_id": resp["conversation"]["id"],
+                    "hint": "Helper spawned in target project. Call wait_for_reply(msg_id, timeout_seconds=18).",
+                }
+            cmd_id = "cmd_" + uuid.uuid4().hex[:12]
+            now = bus_core.utc_now_iso()
+            cmd_payload = {
+                "project_id": target_project_id,
+                "title": f"[Bus Helper] Re: {to_title[:36]}",
+                "model": args.get("model", "flash"),
+                "tags": ["session-bus-helper"],
+                "prompt": helper_prompt,
+            }
+            conn.execute(
+                """
+                INSERT INTO commands (cmd_id, cmd_type, payload_json, status, created_at, updated_at)
+                VALUES (?, 'new_conversation', ?, 'queued', ?, ?)
+                """,
+                (cmd_id, json.dumps(cmd_payload, ensure_ascii=False), now, now),
+            )
+            conn.commit()
+            return {
+                "mode": "queued_project_helper",
+                "msg_id": enq["msg_id"],
+                "cmd_id": cmd_id,
+                "target_conversation_id": to_cid,
+                "target_project_id": target_project_id,
+                "router": bus_core.get_router_health(conn),
+                "hint": "Helper creation queued for Sidecar router (~1s). Call wait_for_reply(msg_id, timeout_seconds=18).",
+            }
+
+        raise ValueError(f"Unknown tool: {name}")
+    finally:
+        conn.close()
+
+
+def serve() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            request = json.loads(line)
+        except ValueError:
+            continue
+        identifier = request.get("id")
+        if identifier is None:
+            continue
+        try:
+            method = request.get("method", "")
+            params = request.get("params") or {}
+            if method == "initialize":
+                result = {
+                    "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "session-bus", "version": "0.2.0"},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": TOOLS}
+            elif method == "tools/call":
+                tool_name = params.get("name", "")
+                tool_args = params.get("arguments") or {}
+                try:
+                    payload = handle_tool(tool_name, tool_args)
+                    result = {
+                        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                        "isError": False,
+                    }
+                except Exception as exc:
+                    result = {
+                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
+                        "isError": True,
+                    }
+            else:
+                raise ValueError(f"Unsupported method: {method}")
+            response = {"jsonrpc": "2.0", "id": identifier, "result": result}
+        except Exception as exc:
+            response = {
+                "jsonrpc": "2.0",
+                "id": identifier,
+                "error": {"code": -32602, "message": str(exc)},
+            }
+        sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    serve()

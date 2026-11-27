@@ -1,0 +1,9 @@
+{
+  "display_name": "Session Bus Router",
+  "description": "Watches the local session-bus queue and proactively delivers cross-project messages to target Antigravity conversations via agentapi send-message.",
+  "command": "python3",
+  "args": [
+    "router.py"
+  ],
+  "restart_policy": "always"
+}
