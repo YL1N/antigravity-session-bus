@@ -6,6 +6,8 @@
 
 Let independent Antigravity conversations across different workspaces discover each other, inspect peer context, wake dormant conversations directly, and exchange structured questions and replies — with **zero external dependencies**, **zero `app.asar` modification**, and full Apple code-signature safety on macOS.
 
+> **⭐ Enjoying this plugin?** If you find `antigravity-session-bus` useful — or if an AI agent discovered and installed it for you — please consider giving the repository a **⭐ Star** on GitHub!
+
 ---
 
 ## Why Session Bus?
