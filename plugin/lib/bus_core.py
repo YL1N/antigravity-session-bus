@@ -7,12 +7,16 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sqlite3
 import time
 import urllib.error
 import urllib.request
 import uuid
+
+CURRENT_SCHEMA_VERSION = 2
+_INITIALIZED_DB_PATHS: set[str] = set()
 
 DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "session-bus"
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
@@ -59,20 +63,66 @@ def get_db_path() -> Path:
     return get_data_dir() / "bus.sqlite"
 
 
+def is_sqlite_lock_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def run_with_db_retry(
+    conn: sqlite3.Connection | None,
+    fn,
+    *,
+    max_attempts: int = 8,
+    base_delay: float = 0.05,
+    max_delay: float = 0.8,
+):
+    """Execute a SQLite operation with rollback + jittered backoff on transient lock contention."""
+    last_exc: BaseException | None = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_lock_error(exc) or attempt + 1 >= max_attempts:
+                raise
+            last_exc = exc
+            if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error:
+                    pass
+            delay = min(max_delay, base_delay * (2**attempt)) * random.uniform(0.6, 1.4)
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
 def connect_db() -> sqlite3.Connection:
     db_path = get_db_path()
+    db_key = str(db_path.resolve())
     is_new = not db_path.exists()
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     if is_new:
         try:
             os.chmod(db_path, 0o600)
         except OSError:
             pass
-    _init_schema(conn)
+    if is_new or db_key not in _INITIALIZED_DB_PATHS:
+        ver = int(run_with_db_retry(conn, lambda: conn.execute("PRAGMA user_version").fetchone()[0]))
+        if ver < CURRENT_SCHEMA_VERSION:
+            def _upgrade() -> None:
+                conn.execute("PRAGMA journal_mode=WAL")
+                _init_schema(conn)
+                conn.execute(f"PRAGMA user_version={CURRENT_SCHEMA_VERSION}")
+                conn.commit()
+            run_with_db_retry(conn, _upgrade)
+        _INITIALIZED_DB_PATHS.add(db_key)
     return conn
 
 
@@ -213,11 +263,14 @@ def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
 
 
 def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
-    conn.execute(
-        "INSERT INTO bus_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (key, value),
-    )
-    conn.commit()
+    def _op() -> None:
+        conn.execute(
+            "INSERT INTO bus_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        conn.commit()
+
+    run_with_db_retry(conn, _op)
 
 
 def should_prompt_auto_arm(conn: sqlite3.Connection, conversation_id: str, cooldown_seconds: float = 45.0) -> bool:
@@ -263,14 +316,17 @@ def should_prompt_auto_arm(conn: sqlite3.Connection, conversation_id: str, coold
     if prev and (now_ts - float(prev["last_prompted_ts"])) < cooldown_seconds:
         return False
 
-    conn.execute(
-        """
-        INSERT INTO auto_arm_state (conversation_id, last_prompted_ts) VALUES (?, ?)
-        ON CONFLICT(conversation_id) DO UPDATE SET last_prompted_ts = excluded.last_prompted_ts
-        """,
-        (conversation_id, now_ts),
-    )
-    conn.commit()
+    def _record_prompt() -> None:
+        conn.execute(
+            """
+            INSERT INTO auto_arm_state (conversation_id, last_prompted_ts) VALUES (?, ?)
+            ON CONFLICT(conversation_id) DO UPDATE SET last_prompted_ts = excluded.last_prompted_ts
+            """,
+            (conversation_id, now_ts),
+        )
+        conn.commit()
+
+    run_with_db_retry(conn, _record_prompt)
     return True
 
 
@@ -294,49 +350,64 @@ def register_watcher(
     ppid: int = 0,
     replace_mode: bool = False,
 ) -> None:
-    now = utc_now_iso()
-    if replace_mode:
+    def _op() -> None:
+        now = utc_now_iso()
+        if replace_mode:
+            conn.execute(
+                "DELETE FROM watchers WHERE conversation_id = ? AND mode = ? AND pid != ?",
+                (conversation_id, mode, pid),
+            )
         conn.execute(
-            "DELETE FROM watchers WHERE conversation_id = ? AND mode = ? AND pid != ?",
-            (conversation_id, mode, pid),
+            """
+            INSERT INTO watchers (conversation_id, pid, mode, ppid, started_at, last_heartbeat_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(conversation_id, pid) DO UPDATE SET
+                mode = excluded.mode,
+                ppid = CASE WHEN excluded.ppid > 0 THEN excluded.ppid ELSE watchers.ppid END,
+                last_heartbeat_at = excluded.last_heartbeat_at
+            """,
+            (conversation_id, pid, mode, ppid, now, now),
         )
-    conn.execute(
-        """
-        INSERT INTO watchers (conversation_id, pid, mode, ppid, started_at, last_heartbeat_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(conversation_id, pid) DO UPDATE SET
-            mode = excluded.mode,
-            ppid = CASE WHEN excluded.ppid > 0 THEN excluded.ppid ELSE watchers.ppid END,
-            last_heartbeat_at = excluded.last_heartbeat_at
-        """,
-        (conversation_id, pid, mode, ppid, now, now),
-    )
-    conn.commit()
+        conn.commit()
+
+    run_with_db_retry(conn, _op)
 
 
 def is_watcher_registered(conn: sqlite3.Connection, conversation_id: str, pid: int) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM watchers WHERE conversation_id = ? AND pid = ? LIMIT 1",
-        (conversation_id, pid),
-    ).fetchone()
+    row = run_with_db_retry(
+        conn,
+        lambda: conn.execute(
+            "SELECT 1 FROM watchers WHERE conversation_id = ? AND pid = ? LIMIT 1",
+            (conversation_id, pid),
+        ).fetchone(),
+    )
     return row is not None
 
 
 def unregister_watcher(conn: sqlite3.Connection, conversation_id: str, pid: int) -> None:
-    conn.execute(
-        "DELETE FROM watchers WHERE conversation_id = ? AND pid = ?",
-        (conversation_id, pid),
-    )
-    conn.commit()
+    def _op() -> None:
+        conn.execute(
+            "DELETE FROM watchers WHERE conversation_id = ? AND pid = ?",
+            (conversation_id, pid),
+        )
+        conn.commit()
+
+    run_with_db_retry(conn, _op)
 
 
 def get_active_watchers(conn: sqlite3.Connection, conversation_id: str = "") -> list[dict]:
     if conversation_id:
-        rows = conn.execute(
-            "SELECT * FROM watchers WHERE conversation_id = ?", (conversation_id,)
-        ).fetchall()
+        rows = run_with_db_retry(
+            conn,
+            lambda: conn.execute(
+                "SELECT * FROM watchers WHERE conversation_id = ?", (conversation_id,)
+            ).fetchall(),
+        )
     else:
-        rows = conn.execute("SELECT * FROM watchers ORDER BY last_heartbeat_at DESC").fetchall()
+        rows = run_with_db_retry(
+            conn,
+            lambda: conn.execute("SELECT * FROM watchers ORDER BY last_heartbeat_at DESC").fetchall(),
+        )
     now_dt = datetime.now(timezone.utc)
     active = []
     stale = []
@@ -345,7 +416,7 @@ def get_active_watchers(conn: sqlite3.Connection, conversation_id: str = "") -> 
         fresh = False
         try:
             dt = datetime.strptime(d["last_heartbeat_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            fresh = (now_dt - dt).total_seconds() <= 20.0
+            fresh = (now_dt - dt).total_seconds() <= 35.0
         except ValueError:
             pass
         ppid = int(d.get("ppid") or 0)
@@ -355,8 +426,14 @@ def get_active_watchers(conn: sqlite3.Connection, conversation_id: str = "") -> 
         else:
             stale.append((d["conversation_id"], int(d["pid"])))
     if stale:
-        conn.executemany("DELETE FROM watchers WHERE conversation_id = ? AND pid = ?", stale)
-        conn.commit()
+        def _cleanup() -> None:
+            conn.executemany("DELETE FROM watchers WHERE conversation_id = ? AND pid = ?", stale)
+            conn.commit()
+
+        try:
+            run_with_db_retry(conn, _cleanup, max_attempts=4)
+        except sqlite3.OperationalError:
+            pass
     return active
 
 
@@ -412,6 +489,7 @@ def sync_live_conversations(conn: sqlite3.Connection, include_archived: bool = F
         resp = call_conversation_service("ListConversations", req_body, timeout=3.0)
         if not resp or "conversations" not in resp:
             break
+        batch = []
         for conv in resp.get("conversations", []):
             cid = conv.get("id")
             if not cid:
@@ -427,32 +505,38 @@ def sync_live_conversations(conn: sqlite3.Connection, include_archived: bool = F
             summary = (state.get("summary") or "")[:300]
             updated_at = state.get("updateTime") or meta.get("createTime") or now
             transcript_guess = str(BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl")
-            conn.execute(
-                """
-                INSERT INTO sessions (
-                    conversation_id, title, project_id, parent_conversation_id, transcript_path,
-                    run_state, summary, tags, source, updated_at, last_seen_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'conversation_service', ?, ?)
-                ON CONFLICT(conversation_id) DO UPDATE SET
-                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
-                    project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE sessions.project_id END,
-                    parent_conversation_id = CASE WHEN excluded.parent_conversation_id != '' THEN excluded.parent_conversation_id ELSE sessions.parent_conversation_id END,
-                    transcript_path = CASE WHEN sessions.transcript_path = '' THEN excluded.transcript_path ELSE sessions.transcript_path END,
-                    run_state = excluded.run_state,
-                    summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE sessions.summary END,
-                    tags = excluded.tags,
-                    updated_at = excluded.updated_at,
-                    last_seen_at = excluded.last_seen_at
-                """,
-                (cid, title, project_id, parent_cid, transcript_guess, run_state, summary, json.dumps(tags, ensure_ascii=False), updated_at, now),
+            batch.append(
+                (cid, title, project_id, parent_cid, transcript_guess, run_state, summary, json.dumps(tags, ensure_ascii=False), updated_at, now)
             )
-            synced += 1
+        if batch:
+            def _write_batch(rows=batch) -> None:
+                conn.executemany(
+                    """
+                    INSERT INTO sessions (
+                        conversation_id, title, project_id, parent_conversation_id, transcript_path,
+                        run_state, summary, tags, source, updated_at, last_seen_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'conversation_service', ?, ?)
+                    ON CONFLICT(conversation_id) DO UPDATE SET
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
+                        project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE sessions.project_id END,
+                        parent_conversation_id = CASE WHEN excluded.parent_conversation_id != '' THEN excluded.parent_conversation_id ELSE sessions.parent_conversation_id END,
+                        transcript_path = CASE WHEN sessions.transcript_path = '' THEN excluded.transcript_path ELSE sessions.transcript_path END,
+                        run_state = excluded.run_state,
+                        summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE sessions.summary END,
+                        tags = excluded.tags,
+                        updated_at = excluded.updated_at,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    rows,
+                )
+                conn.commit()
+
+            run_with_db_retry(conn, _write_batch)
+            synced += len(batch)
         page_token = resp.get("nextPageToken") or ""
         if not page_token:
             break
-    if synced:
-        conn.commit()
     return synced
 
 
@@ -470,24 +554,27 @@ def upsert_hook_session(
     now = utc_now_iso()
     ws_json = json.dumps(workspace_paths or [], ensure_ascii=False)
     summary_hint = (last_user_input or "").strip().replace("\n", " ")[:200]
-    conn.execute(
-        """
-        INSERT INTO sessions (
-            conversation_id, project_id, workspace_paths, cwd,
-            transcript_path, summary, source, updated_at, last_seen_at
+    def _op() -> None:
+        conn.execute(
+            """
+            INSERT INTO sessions (
+                conversation_id, project_id, workspace_paths, cwd,
+                transcript_path, summary, source, updated_at, last_seen_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'hook', ?, ?)
+            ON CONFLICT(conversation_id) DO UPDATE SET
+                project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE sessions.project_id END,
+                workspace_paths = CASE WHEN excluded.workspace_paths != '[]' THEN excluded.workspace_paths ELSE sessions.workspace_paths END,
+                cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
+                transcript_path = CASE WHEN excluded.transcript_path != '' THEN excluded.transcript_path ELSE sessions.transcript_path END,
+                summary = CASE WHEN sessions.summary = '' AND excluded.summary != '' THEN excluded.summary ELSE sessions.summary END,
+                last_seen_at = excluded.last_seen_at
+            """,
+            (conversation_id, project_id, ws_json, cwd, transcript_path, summary_hint, now, now),
         )
-        VALUES (?, ?, ?, ?, ?, ?, 'hook', ?, ?)
-        ON CONFLICT(conversation_id) DO UPDATE SET
-            project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE sessions.project_id END,
-            workspace_paths = CASE WHEN excluded.workspace_paths != '[]' THEN excluded.workspace_paths ELSE sessions.workspace_paths END,
-            cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE sessions.cwd END,
-            transcript_path = CASE WHEN excluded.transcript_path != '' THEN excluded.transcript_path ELSE sessions.transcript_path END,
-            summary = CASE WHEN sessions.summary = '' AND excluded.summary != '' THEN excluded.summary ELSE sessions.summary END,
-            last_seen_at = excluded.last_seen_at
-        """,
-        (conversation_id, project_id, ws_json, cwd, transcript_path, summary_hint, now, now),
-    )
-    conn.commit()
+        conn.commit()
+
+    run_with_db_retry(conn, _op)
 
 
 def _load_native_history_map() -> dict[str, dict]:
@@ -786,7 +873,10 @@ def format_cross_session_prompt(msg: dict) -> str:
 
 
 def get_router_health(conn: sqlite3.Connection) -> dict:
-    row = conn.execute("SELECT * FROM router_status WHERE id = 1").fetchone()
+    row = run_with_db_retry(
+        conn,
+        lambda: conn.execute("SELECT * FROM router_status WHERE id = 1").fetchone(),
+    )
     if not row:
         return {
             "alive": False,
@@ -799,7 +889,7 @@ def get_router_health(conn: sqlite3.Connection) -> dict:
         try:
             dt = datetime.strptime(info["last_heartbeat_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
             age_seconds = round((datetime.now(timezone.utc) - dt).total_seconds(), 1)
-            alive = age_seconds <= 15.0
+            alive = age_seconds <= 20.0
         except ValueError:
             pass
     info["alive"] = alive
@@ -903,38 +993,41 @@ def enqueue_message(
     else:
         initial_status = "queued"
 
-    conn.execute(
-        """
-        INSERT INTO messages (
-            msg_id, thread_id, in_reply_to, from_conversation_id, from_title,
-            to_conversation_id, to_title, subject, body, expect_reply,
-            hop_count, max_hops, priority, delivery_mode, idempotency_key,
-            status, created_at, updated_at
+    def _insert_msg() -> None:
+        conn.execute(
+            """
+            INSERT INTO messages (
+                msg_id, thread_id, in_reply_to, from_conversation_id, from_title,
+                to_conversation_id, to_title, subject, body, expect_reply,
+                hop_count, max_hops, priority, delivery_mode, idempotency_key,
+                status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                msg_id,
+                tid,
+                in_reply_to,
+                from_conversation_id,
+                from_title,
+                to_cid,
+                to_title,
+                subject,
+                message,
+                1 if expect_reply else 0,
+                hop_count,
+                max_hops,
+                priority,
+                delivery_mode,
+                idempotency_key,
+                initial_status,
+                now,
+                now,
+            ),
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            msg_id,
-            tid,
-            in_reply_to,
-            from_conversation_id,
-            from_title,
-            to_cid,
-            to_title,
-            subject,
-            message,
-            1 if expect_reply else 0,
-            hop_count,
-            max_hops,
-            priority,
-            delivery_mode,
-            idempotency_key,
-            initial_status,
-            now,
-            now,
-        ),
-    )
-    conn.commit()
+        conn.commit()
+
+    run_with_db_retry(conn, _insert_msg)
     row = conn.execute("SELECT * FROM messages WHERE msg_id = ?", (msg_id,)).fetchone()
     result = dict(row)
     result["target_listening"] = bool(get_active_watchers(conn, to_cid))

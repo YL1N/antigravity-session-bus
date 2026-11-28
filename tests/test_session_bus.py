@@ -197,6 +197,51 @@ class SessionBusTests(unittest.TestCase):
         self.assertIn(sent["msg_id"], proc.stdout)
         self.assertIn("Wake up via background watcher!", proc.stdout)
 
+    def test_sqlite_lock_contention_retry_and_busy_timeout(self) -> None:
+        import sqlite3
+        import threading
+        import time
+
+        conn = bus_core.connect_db()
+        try:
+            timeout_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            user_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+            self.assertGreaterEqual(timeout_ms, 10000)
+            self.assertEqual(user_ver, bus_core.CURRENT_SCHEMA_VERSION)
+        finally:
+            conn.close()
+
+        # Simulate a transient SQLite OperationalError: database is locked on a connection
+        # with a tiny busy_timeout so retry logic in register_watcher must recover cleanly.
+        db_path = bus_core.get_db_path()
+        locked = threading.Event()
+        released = threading.Event()
+
+        def hold_write_lock() -> None:
+            blocker = sqlite3.connect(str(db_path), isolation_level=None, timeout=5.0)
+            try:
+                blocker.execute("BEGIN IMMEDIATE")
+                locked.set()
+                time.sleep(0.25)
+                blocker.execute("COMMIT")
+            finally:
+                blocker.close()
+                released.set()
+
+        t = threading.Thread(target=hold_write_lock, daemon=True)
+        t.start()
+        self.assertTrue(locked.wait(timeout=3.0))
+
+        contender = bus_core.connect_db()
+        try:
+            contender.execute("PRAGMA busy_timeout=50")
+            bus_core.register_watcher(contender, CID_A, os.getpid(), mode="inbox", ppid=os.getppid(), replace_mode=True)
+            self.assertTrue(bus_core.is_watcher_registered(contender, CID_A, os.getpid()))
+        finally:
+            contender.close()
+            t.join(timeout=3.0)
+            self.assertTrue(released.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

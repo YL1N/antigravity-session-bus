@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import random
 import signal
+import sqlite3
 import sys
 import time
 
@@ -22,6 +24,7 @@ sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 import bus_core  # noqa: E402
 
 STOP = False
+HEARTBEAT_INTERVAL_SECONDS = 10.0
 
 
 def _handle_stop(signum, frame):
@@ -84,80 +87,96 @@ def main() -> int:
     mode = f"reply:{args.in_reply_to}" if args.in_reply_to else "inbox"
     deadline = (time.monotonic() + args.timeout) if args.timeout > 0 else None
 
-    conn = bus_core.connect_db()
+    conn = bus_core.run_with_db_retry(None, bus_core.connect_db, max_attempts=10)
     try:
         bus_core.register_watcher(conn, cid, pid, mode, ppid=initial_ppid, replace_mode=True)
-        last_beat = time.monotonic()
+        # Spread heartbeats across concurrent watchers to avoid thundering-herd lock spikes.
+        last_beat = time.monotonic() - random.uniform(0.0, 3.0)
 
         while not STOP:
-            if _is_orphaned(conn, initial_ppid, initial_ls_addr) or not bus_core.is_watcher_registered(conn, cid, pid):
-                return 0
-
             now_mono = time.monotonic()
-            if now_mono - last_beat >= 5.0:
-                bus_core.register_watcher(conn, cid, pid, mode, ppid=initial_ppid)
-                last_beat = now_mono
-
-            # When native Sidecar agentapi push is healthy, do NOT steal 'queued' messages
-            # intended for direct agentapi delivery.
-            push_ready = bus_core.router_push_ready(conn)
-            allowed_statuses = (
-                ("queued_watcher", "push_failed", "inbox_only")
-                if push_ready
-                else ("queued", "queued_watcher", "push_failed", "inbox_only")
-            )
-            placeholders = ",".join("?" for _ in allowed_statuses)
-
-            if args.in_reply_to:
-                rows = conn.execute(
-                    f"""
-                    SELECT * FROM messages
-                    WHERE to_conversation_id = ?
-                      AND in_reply_to = ?
-                      AND status IN ({placeholders})
-                      AND (read_at = '' OR read_at IS NULL)
-                    ORDER BY created_at ASC
-                    LIMIT 5
-                    """,
-                    (cid, args.in_reply_to, *allowed_statuses),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"""
-                    SELECT * FROM messages
-                    WHERE to_conversation_id = ?
-                      AND status IN ({placeholders})
-                      AND (read_at = '' OR read_at IS NULL)
-                    ORDER BY
-                        CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
-                        created_at ASC
-                    LIMIT 5
-                    """,
-                    (cid, *allowed_statuses),
-                ).fetchall()
-
-            if rows:
-                now = bus_core.utc_now_iso()
-                blocks = []
-                for row in rows:
-                    msg = dict(row)
-                    cur = conn.execute(
-                        f"""
-                        UPDATE messages
-                        SET status = 'delivered_watcher',
-                            delivery_method = 'background_watcher',
-                            delivered_at = ?,
-                            updated_at = ?
-                        WHERE msg_id = ? AND status IN ({placeholders})
-                        """,
-                        (now, now, msg["msg_id"], *allowed_statuses),
-                    )
-                    if cur.rowcount > 0:
-                        blocks.append(bus_core.format_cross_session_prompt(msg))
-                conn.commit()
-                if blocks:
-                    print("\n\n========================================\n\n".join(blocks))
+            try:
+                if _is_orphaned(conn, initial_ppid, initial_ls_addr) or not bus_core.is_watcher_registered(conn, cid, pid):
                     return 0
+
+                if now_mono - last_beat >= HEARTBEAT_INTERVAL_SECONDS:
+                    bus_core.register_watcher(conn, cid, pid, mode, ppid=initial_ppid)
+                    last_beat = now_mono
+
+                # When native Sidecar agentapi push is healthy, do NOT steal 'queued' messages
+                # intended for direct agentapi delivery.
+                push_ready = bus_core.router_push_ready(conn)
+                allowed_statuses = (
+                    ("queued_watcher", "push_failed", "inbox_only")
+                    if push_ready
+                    else ("queued", "queued_watcher", "push_failed", "inbox_only")
+                )
+                placeholders = ",".join("?" for _ in allowed_statuses)
+
+                if args.in_reply_to:
+                    rows = conn.execute(
+                        f"""
+                        SELECT * FROM messages
+                        WHERE to_conversation_id = ?
+                          AND in_reply_to = ?
+                          AND status IN ({placeholders})
+                          AND (read_at = '' OR read_at IS NULL)
+                        ORDER BY created_at ASC
+                        LIMIT 5
+                        """,
+                        (cid, args.in_reply_to, *allowed_statuses),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""
+                        SELECT * FROM messages
+                        WHERE to_conversation_id = ?
+                          AND status IN ({placeholders})
+                          AND (read_at = '' OR read_at IS NULL)
+                        ORDER BY
+                            CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
+                            created_at ASC
+                        LIMIT 5
+                        """,
+                        (cid, *allowed_statuses),
+                    ).fetchall()
+
+                if rows:
+                    def _claim_rows() -> list[str]:
+                        now = bus_core.utc_now_iso()
+                        claimed: list[str] = []
+                        for row in rows:
+                            msg = dict(row)
+                            cur = conn.execute(
+                                f"""
+                                UPDATE messages
+                                SET status = 'delivered_watcher',
+                                    delivery_method = 'background_watcher',
+                                    delivered_at = ?,
+                                    updated_at = ?
+                                WHERE msg_id = ? AND status IN ({placeholders})
+                                """,
+                                (now, now, msg["msg_id"], *allowed_statuses),
+                            )
+                            if cur.rowcount > 0:
+                                claimed.append(bus_core.format_cross_session_prompt(msg))
+                        conn.commit()
+                        return claimed
+
+                    blocks = bus_core.run_with_db_retry(conn, _claim_rows)
+                    if blocks:
+                        print("\n\n========================================\n\n".join(blocks))
+                        return 0
+            except sqlite3.OperationalError as exc:
+                if not bus_core.is_sqlite_lock_error(exc):
+                    raise
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error:
+                    pass
+                time.sleep(random.uniform(0.25, 0.75))
+                continue
 
             if deadline is not None and now_mono >= deadline:
                 print("[SESSION-BUS WATCHER] Timeout reached with no incoming messages.")
@@ -170,7 +189,10 @@ def main() -> int:
             bus_core.unregister_watcher(conn, cid, pid)
         except Exception:
             pass
-        conn.close()
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

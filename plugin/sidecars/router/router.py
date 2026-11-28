@@ -23,6 +23,7 @@ sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 import bus_core  # noqa: E402
 
 POLL_INTERVAL_SECONDS = 1.0
+HEARTBEAT_INTERVAL_SECONDS = 5.0
 SYNC_INTERVAL_SECONDS = 15.0
 MAX_PUSH_ATTEMPTS = 4
 MAX_BUSY_WAIT_SECONDS = 120.0
@@ -53,31 +54,50 @@ def update_heartbeat(
     last_error: str = "",
     pushed_delta: int = 0,
     failed_delta: int = 0,
+    clear_error: bool = False,
 ) -> None:
-    now = bus_core.utc_now_iso()
-    has_ls = 1 if bus_core.ls_api_available() else 0
-    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
-    conn.execute(
-        """
-        INSERT INTO router_status (
-            id, pid, started_at, last_heartbeat_at, agentapi_path,
-            has_ls_api, ls_address, last_error, pushed_count, failed_count
+    def _op() -> None:
+        now = bus_core.utc_now_iso()
+        has_ls = 1 if bus_core.ls_api_available() else 0
+        ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
+        conn.execute(
+            """
+            INSERT INTO router_status (
+                id, pid, started_at, last_heartbeat_at, agentapi_path,
+                has_ls_api, ls_address, last_error, pushed_count, failed_count
+            )
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                pid = excluded.pid,
+                started_at = CASE WHEN router_status.pid != excluded.pid THEN excluded.started_at ELSE router_status.started_at END,
+                last_heartbeat_at = excluded.last_heartbeat_at,
+                agentapi_path = excluded.agentapi_path,
+                has_ls_api = excluded.has_ls_api,
+                ls_address = excluded.ls_address,
+                last_error = CASE
+                    WHEN ? THEN ''
+                    WHEN excluded.last_error != '' THEN excluded.last_error
+                    ELSE router_status.last_error
+                END,
+                pushed_count = router_status.pushed_count + excluded.pushed_count,
+                failed_count = router_status.failed_count + excluded.failed_count
+            """,
+            (
+                os.getpid(),
+                started_at,
+                now,
+                agentapi_path,
+                has_ls,
+                ls_addr,
+                last_error,
+                pushed_delta,
+                failed_delta,
+                1 if clear_error else 0,
+            ),
         )
-        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            pid = excluded.pid,
-            started_at = CASE WHEN router_status.pid != excluded.pid THEN excluded.started_at ELSE router_status.started_at END,
-            last_heartbeat_at = excluded.last_heartbeat_at,
-            agentapi_path = excluded.agentapi_path,
-            has_ls_api = excluded.has_ls_api,
-            ls_address = excluded.ls_address,
-            last_error = CASE WHEN excluded.last_error != '' THEN excluded.last_error ELSE router_status.last_error END,
-            pushed_count = router_status.pushed_count + excluded.pushed_count,
-            failed_count = router_status.failed_count + excluded.failed_count
-        """,
-        (os.getpid(), started_at, now, agentapi_path, has_ls, ls_addr, last_error, pushed_delta, failed_delta),
-    )
-    conn.commit()
+        conn.commit()
+
+    bus_core.run_with_db_retry(conn, _op)
 
 
 def target_is_running(target_cid: str) -> bool:
@@ -120,7 +140,7 @@ def process_queued_messages(conn, agentapi_bin: str) -> tuple[int, int, str]:
     rows = conn.execute(
         """
         SELECT * FROM messages
-        WHERE status = 'queued' AND delivery_mode IN ('auto', 'push') AND (read_at = '' OR read_at IS NULL)
+        WHERE status = 'queued' AND delivery_mode IN ('auto', 'push')
         ORDER BY
             CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
             created_at ASC
@@ -295,10 +315,13 @@ def main() -> None:
     )
 
     last_sync = 0.0
-    while RUNNING:
-        try:
-            conn = bus_core.connect_db()
+    last_beat = 0.0
+    conn = None
+    try:
+        while RUNNING:
             try:
+                if conn is None:
+                    conn = bus_core.run_with_db_retry(None, bus_core.connect_db)
                 now_mono = time.monotonic()
                 if now_mono - last_sync >= SYNC_INTERVAL_SECONDS:
                     bus_core.sync_live_conversations(conn, include_archived=False)
@@ -307,12 +330,32 @@ def main() -> None:
                     agentapi_bin = find_agentapi()
                 pushed, failed, err = process_queued_messages(conn, agentapi_bin)
                 process_queued_commands(conn, agentapi_bin)
-                update_heartbeat(conn, started_at, agentapi_bin, err, pushed, failed)
-            finally:
+                if pushed > 0 or failed > 0 or err or (now_mono - last_beat >= HEARTBEAT_INTERVAL_SECONDS):
+                    update_heartbeat(
+                        conn,
+                        started_at,
+                        agentapi_bin,
+                        err,
+                        pushed,
+                        failed,
+                        clear_error=(pushed > 0 and not err),
+                    )
+                    last_beat = now_mono
+            except Exception as exc:
+                log(f"Loop error: {exc}")
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+            time.sleep(POLL_INTERVAL_SECONDS)
+    finally:
+        if conn is not None:
+            try:
                 conn.close()
-        except Exception as exc:
-            log(f"Loop error: {exc}")
-        time.sleep(POLL_INTERVAL_SECONDS)
+            except Exception:
+                pass
     log("Router stopped cleanly.")
 
 
