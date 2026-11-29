@@ -252,6 +252,66 @@ class SessionBusTests(unittest.TestCase):
         self.assertEqual(bus_core.resolve_model_alias("flash"), "flash")
         self.assertEqual(bus_core.resolve_model_alias(""), "flash")
 
+    def test_transcript_error_and_quota_surfacing_in_get_session(self) -> None:
+        import json
+        from unittest.mock import patch
+
+        brain_dir = Path(self._tmp.name) / "brain"
+        tpath = brain_dir / CID_B / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        steps = [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "<USER_REQUEST>Draft intro</USER_REQUEST>", "created_at": "2026-11-30T00:00:00Z"},
+            {"step_index": 1, "type": "ERROR_MESSAGE", "source": "SYSTEM", "status": "DONE", "error": "API error (429): RESOURCE_EXHAUSTED weekly quota exceeded", "created_at": "2026-11-30T00:00:01Z"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "ERROR", "model": "claude-opus-5-5-high", "error": "Model quota limit reached", "created_at": "2026-11-30T00:00:02Z"},
+        ]
+        tpath.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+
+        with patch.object(bus_core, "BRAIN_DIR", brain_dir), patch.object(
+            bus_core, "call_conversation_service_detailed", return_value=({"state": {"runState": "RUN_STATE_IDLE"}}, None)
+        ):
+            res = bus_mcp.handle_tool("get_session", {"target": CID_B, "tail_messages": 5})
+            self.assertEqual(res["run_state"], "RUN_STATE_IDLE")
+            self.assertEqual(res["model"], "claude-opus-5-5-high")
+            self.assertFalse(res["has_assistant_reply"])
+            self.assertTrue(res["trailing_error"])
+            self.assertTrue(res["quota_exhausted"])
+            self.assertTrue(res["fallback_recommended"])
+            self.assertIn("quota", res["last_error"].lower())
+            roles = [m["role"] for m in res["recent_messages"]]
+            self.assertIn("error", roles)
+
+            # Once a subsequent successful assistant step arrives, trailing_error clears.
+            with tpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "model": "claude-opus-5-5-high", "content": "Finished draft.", "created_at": "2026-11-30T00:00:10Z"}) + "\n")
+            res2 = bus_mcp.handle_tool("get_session", {"target": CID_B, "tail_messages": 5})
+            self.assertTrue(res2["has_assistant_reply"])
+            self.assertFalse(res2["trailing_error"])
+            self.assertFalse(res2["quota_exhausted"])
+            self.assertFalse(res2["fallback_recommended"])
+
+    def test_start_session_surfaces_http_quota_error_without_queueing(self) -> None:
+        from unittest.mock import patch
+
+        fake_err = {
+            "transport_error": False,
+            "http_status": 429,
+            "code": "resource_exhausted",
+            "message": "Weekly quota exhausted for claude-opus-5-5-high",
+            "quota_exhausted": True,
+        }
+        with patch.object(bus_core, "call_conversation_service_detailed", return_value=(None, fake_err)):
+            res = bus_mcp.handle_tool(
+                "start_session",
+                {"project_id": "proj-1", "title": "Opus handoff", "model": "opus-5.5", "prompt": "Draft abstract"},
+            )
+            self.assertFalse(res["created"])
+            self.assertFalse(res["queued"])
+            self.assertEqual(res["resolved_model"], "claude-opus-5-5-high")
+            self.assertEqual(res["http_status"], 429)
+            self.assertTrue(res["quota_exhausted"])
+            self.assertTrue(res["fallback_recommended"])
+            self.assertIn("quota", res["error"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

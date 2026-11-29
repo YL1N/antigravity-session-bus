@@ -269,7 +269,7 @@ def process_queued_commands(conn, agentapi_bin: str) -> None:
             }
             if payload.get("project_id"):
                 cs_body["projectId"] = payload["project_id"]
-            resp = bus_core.call_conversation_service("CreateConversation", cs_body, timeout=10.0)
+            resp, cs_err = bus_core.call_conversation_service_detailed("CreateConversation", cs_body, timeout=10.0)
             if resp and "conversation" in resp:
                 conn.execute(
                     "UPDATE commands SET status='done', result_json=?, updated_at=? WHERE cmd_id=?",
@@ -277,6 +277,14 @@ def process_queued_commands(conn, agentapi_bin: str) -> None:
                 )
                 conn.commit()
                 log(f"Executed {cmd_id} via ConversationService/CreateConversation")
+                continue
+            if cs_err and not cs_err.get("transport_error"):
+                conn.execute(
+                    "UPDATE commands SET status='failed', result_json=?, last_error=?, updated_at=? WHERE cmd_id=?",
+                    (json.dumps(cs_err, ensure_ascii=False), cs_err.get("message", "")[:400], now, cmd_id),
+                )
+                conn.commit()
+                log(f"Command {cmd_id} rejected by CreateConversation: {cs_err.get('code')} {cs_err.get('message')}")
                 continue
             if agentapi_bin:
                 proc = subprocess.run(

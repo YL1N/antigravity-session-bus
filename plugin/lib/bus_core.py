@@ -485,11 +485,38 @@ def ls_api_available() -> bool:
     return bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
 
 
-def call_conversation_service(method: str, body: dict, timeout: float = 4.0) -> dict | None:
+QUOTA_OR_CAPACITY_RE = re.compile(
+    r"(quota|resource_exhausted|rate[\s_-]?limit|too many requests|\b429\b|capacity|exhausted|"
+    r"overloaded|usage limit|weekly limit|credit|no capacity|model.*unavailable|unavailable)",
+    re.IGNORECASE,
+)
+
+
+def is_quota_or_capacity_error(text: str, http_status: int = 0) -> bool:
+    if http_status in (429, 503, 529):
+        return True
+    return bool(text and QUOTA_OR_CAPACITY_RE.search(text))
+
+
+def call_conversation_service_detailed(
+    method: str, body: dict, timeout: float = 4.0
+) -> tuple[dict | None, dict | None]:
+    """Call product.v1.ConversationService and return (response, error_detail).
+
+    When the local service explicitly responds with an HTTP error (e.g. 429 quota
+    exhausted or 400 invalid_argument), `error_detail["transport_error"]` is False
+    so callers surface the error immediately instead of silently queuing retries.
+    """
     address = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
     if not address or not csrf:
-        return None
+        return None, {
+            "transport_error": True,
+            "http_status": 0,
+            "code": "ls_env_unavailable",
+            "message": "ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN not set in process env",
+            "quota_exhausted": False,
+        }
     url = f"http://{address}/product.v1.ConversationService/{method}"
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
@@ -505,9 +532,44 @@ def call_conversation_service(method: str, body: dict, timeout: float = 4.0) -> 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw) if raw.strip() else {}
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
-        return None
+            return (json.loads(raw) if raw.strip() else {}), None
+    except urllib.error.HTTPError as exc:
+        raw_err = ""
+        try:
+            raw_err = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        code = ""
+        msg = raw_err.strip()
+        try:
+            parsed = json.loads(raw_err)
+            if isinstance(parsed, dict):
+                code = str(parsed.get("code") or "")
+                msg = str(parsed.get("message") or msg)
+        except ValueError:
+            pass
+        if not msg:
+            msg = f"HTTP {exc.code} {exc.reason}"
+        return None, {
+            "transport_error": False,
+            "http_status": int(exc.code or 0),
+            "code": code or f"http_{exc.code}",
+            "message": msg[:600],
+            "quota_exhausted": is_quota_or_capacity_error(f"{code} {msg}", int(exc.code or 0)),
+        }
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+        return None, {
+            "transport_error": True,
+            "http_status": 0,
+            "code": type(exc).__name__,
+            "message": str(exc)[:400],
+            "quota_exhausted": False,
+        }
+
+
+def call_conversation_service(method: str, body: dict, timeout: float = 4.0) -> dict | None:
+    resp, _ = call_conversation_service_detailed(method, body, timeout=timeout)
+    return resp
 
 
 def sync_live_conversations(conn: sqlite3.Connection, include_archived: bool = False, max_pages: int = 3) -> int:
@@ -806,33 +868,71 @@ def resolve_target(conn: sqlite3.Connection, target: str) -> tuple[str, str]:
     )
 
 
-def read_transcript_tail(conversation_id: str, tail_messages: int = 12, max_chars_each: int = 1500) -> list[dict]:
-    """Read recent user & assistant messages from Antigravity transcript.jsonl."""
+def _read_transcript_steps(conversation_id: str, max_bytes: int = 4 * 1024 * 1024) -> tuple[bool, list[dict]]:
     tpath = BRAIN_DIR / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
     if not tpath.exists():
-        return []
+        return False, []
     try:
         with tpath.open("rb") as f:
             f.seek(0, 2)
             size = f.tell()
-            # Read at most last 4MB to stay fast.
-            f.seek(max(0, size - 4 * 1024 * 1024))
+            f.seek(max(0, size - max_bytes))
             raw = f.read().decode("utf-8-sig", errors="replace")
     except OSError:
-        return []
-    messages = []
+        return False, []
+    steps: list[dict] = []
     for line in raw.splitlines():
         if not line.strip():
             continue
         try:
-            step = json.loads(line)
+            obj = json.loads(line)
         except ValueError:
             continue
-        source = step.get("source", "")
-        stype = step.get("type", "")
+        if isinstance(obj, dict):
+            steps.append(obj)
+    return True, steps
+
+
+def _extract_step_error_text(step: dict) -> str:
+    err = step.get("error")
+    if isinstance(err, dict):
+        err = err.get("message") or json.dumps(err, ensure_ascii=False)
+    err_s = str(err or "").strip()
+    if err_s:
+        return err_s
+    for k in ("error_message", "errorMessage"):
+        v = str(step.get(k) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def read_transcript_tail(conversation_id: str, tail_messages: int = 12, max_chars_each: int = 1500) -> list[dict]:
+    """Read recent user, assistant, and error messages from Antigravity transcript.jsonl."""
+    exists, steps = _read_transcript_steps(conversation_id)
+    if not exists:
+        return []
+    messages = []
+    for step in steps:
+        source = str(step.get("source", "") or "")
+        stype = str(step.get("type", "") or "")
+        status = str(step.get("status", "") or "")
+        err_text = _extract_step_error_text(step)
         role = ""
         text = ""
-        if source == "USER_EXPLICIT" or stype in ("USER_INPUT", "user"):
+        if stype == "ERROR_MESSAGE" or "ERROR_MESSAGE" in stype:
+            role = "error"
+            text = err_text or str(step.get("content") or "").strip() or f"[{stype}] status={status}"
+        elif status in ("ERROR", "FAILED", "CANCELLED") and (
+            stype in ("PLANNER_RESPONSE", "ERROR_MESSAGE") or (err_text and stype != "GENERIC")
+        ):
+            role = "error"
+            prefix = f"[{stype} {status}]"
+            if step.get("model"):
+                prefix += f" ({step.get('model')})"
+            body_part = err_text or str(step.get("content") or "").strip()
+            text = f"{prefix} {body_part}".strip()
+        elif source == "USER_EXPLICIT" or stype in ("USER_INPUT", "user"):
             role = "user"
             content = step.get("content", "")
             if isinstance(content, str):
@@ -843,7 +943,6 @@ def read_transcript_tail(conversation_id: str, tail_messages: int = 12, max_char
                 continue
             content = step.get("content", "")
             if isinstance(content, str) and content.strip():
-                # Skip raw tool output echoes often logged as GENERIC starting with Created At:
                 if stype == "GENERIC" and content.startswith("Created At:"):
                     continue
                 role = "assistant"
@@ -858,15 +957,95 @@ def read_transcript_tail(conversation_id: str, tail_messages: int = 12, max_char
         if role and text:
             if len(text) > max_chars_each:
                 text = text[:max_chars_each] + "\n...[truncated]"
-            messages.append(
-                {
-                    "step_index": step.get("step_index"),
-                    "role": role,
-                    "created_at": step.get("created_at", ""),
-                    "text": text,
-                }
-            )
+            entry = {
+                "step_index": step.get("step_index"),
+                "role": role,
+                "created_at": step.get("created_at", ""),
+                "text": text,
+            }
+            if role == "error":
+                entry["type"] = stype
+                entry["status"] = status
+                if step.get("model"):
+                    entry["model"] = str(step.get("model"))
+            messages.append(entry)
     return messages[-max(1, min(tail_messages, 50)) :]
+
+
+def inspect_transcript_health(conversation_id: str) -> dict:
+    """Inspect recent transcript steps for model identity, completion, and quota/API errors."""
+    exists, steps = _read_transcript_steps(conversation_id)
+    if not exists or not steps:
+        return {
+            "exists": exists,
+            "step_count_tail": 0,
+            "last_step_type": "",
+            "last_step_status": "",
+            "last_step_at": "",
+            "last_model": "",
+            "has_assistant_reply": False,
+            "last_error": "",
+            "last_error_at": "",
+            "last_error_step_index": None,
+            "trailing_error": False,
+            "quota_exhausted": False,
+        }
+
+    last_model = ""
+    has_assistant_reply = False
+    last_error = ""
+    last_error_at = ""
+    last_error_step_index = None
+    trailing_error = False
+    trailing_quota = False
+
+    for step in steps:
+        source = str(step.get("source", "") or "")
+        stype = str(step.get("type", "") or "")
+        status = str(step.get("status", "") or "")
+        if isinstance(step.get("model"), str) and step["model"].strip():
+            last_model = step["model"].strip()
+        err_text = _extract_step_error_text(step)
+        is_fatal_err = (
+            stype == "ERROR_MESSAGE"
+            or "ERROR_MESSAGE" in stype
+            or (status in ("ERROR", "FAILED", "CANCELLED") and stype in ("PLANNER_RESPONSE", "ERROR_MESSAGE"))
+        )
+        if is_fatal_err:
+            last_error = (err_text or str(step.get("content") or "").strip() or f"{stype} {status}")[:600]
+            last_error_at = str(step.get("created_at", "") or "")
+            last_error_step_index = step.get("step_index")
+            trailing_error = True
+            if is_quota_or_capacity_error(last_error):
+                trailing_quota = True
+            continue
+        if (
+            (source == "MODEL" and stype == "PLANNER_RESPONSE" and status not in ("ERROR", "FAILED", "CANCELLED"))
+            or stype == "assistant"
+        ):
+            content = step.get("content", "")
+            has_text = isinstance(content, str) and bool(content.strip())
+            has_tools = bool(step.get("tool_calls") or step.get("toolCalls"))
+            if has_text or has_tools or stype == "assistant":
+                has_assistant_reply = True
+                trailing_error = False
+                trailing_quota = False
+
+    last_step = steps[-1]
+    return {
+        "exists": True,
+        "step_count_tail": len(steps),
+        "last_step_type": str(last_step.get("type", "") or ""),
+        "last_step_status": str(last_step.get("status", "") or ""),
+        "last_step_at": str(last_step.get("created_at", "") or ""),
+        "last_model": last_model,
+        "has_assistant_reply": has_assistant_reply,
+        "last_error": last_error,
+        "last_error_at": last_error_at,
+        "last_error_step_index": last_error_step_index,
+        "trailing_error": trailing_error,
+        "quota_exhausted": trailing_quota,
+    }
 
 
 def format_cross_session_prompt(msg: dict) -> str:

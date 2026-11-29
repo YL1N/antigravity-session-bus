@@ -46,6 +46,7 @@ send_session_message(
 Use `start_session(project_id=..., title=..., model=..., prompt=...)` to launch a brand-new, zero-history conversation in any project (runs as the default agent at standard quota billing):
 
 - Accepts built-in tiers (`flash`, `pro`), exact Antigravity model IDs (e.g. `claude-opus-5-5-high`, `claude-opus-5-5-medium`, `claude-opus-5-5-low`, `claude-sonnet-5-5-high`, `gemini-4-neon-high`), or convenient shorthand aliases (`opus-5.5` / `claude-opus-5.5` → `claude-opus-5-5-high`, `opus-5.5-medium`, `opus-5.5-low`, `sonnet-5.5`).
+- **Safe fallback for scarce-quota models**: pair `start_session` with a bounded watchdog timer and inspect `start_session` (`created`, `quota_exhausted`, `fallback_recommended`, `error`) and `get_session(target=<cid>, tail_messages=5)` (`run_state`, `has_assistant_reply`, `last_error`, `quota_exhausted`, `fallback_recommended`, plus `role="error"` transcript items). If quota is exhausted or the spawned session fails/idles without producing artifacts, immediately fall back to your primary workflow instead of waiting or retrying in a loop.
 
 ## 4. Troubleshoot
 

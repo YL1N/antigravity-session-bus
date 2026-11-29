@@ -342,19 +342,44 @@ def handle_tool(name: str, args: dict) -> dict:
         if name == "get_session":
             cid, title = bus_core.resolve_target(conn, args["target"])
             bus_core.sync_live_conversations(conn)
+            live_conv, _ = bus_core.call_conversation_service_detailed(
+                "GetConversation", {"conversationId": cid}, timeout=3.0
+            )
             row = conn.execute("SELECT * FROM sessions WHERE conversation_id = ?", (cid,)).fetchone()
             _, aliases_by_cid = bus_core.get_aliases_map(conn)
             tail_n = int(args.get("tail_messages", 10))
             tail = bus_core.read_transcript_tail(cid, tail_messages=tail_n) if tail_n > 0 else []
+            health = bus_core.inspect_transcript_health(cid)
+            live_state = (live_conv.get("state") if isinstance(live_conv, dict) else None) or {}
+            live_meta = (live_conv.get("metadata") if isinstance(live_conv, dict) else None) or {}
+            live_ann = (live_conv.get("annotations") if isinstance(live_conv, dict) else None) or {}
+            run_state = str(live_state.get("runState") or (row["run_state"] if row else "") or "")
+            updated_at = str(live_state.get("updateTime") or (row["updated_at"] if row else "") or health["last_step_at"] or "")
+            is_idle_or_stopped = bool(run_state) and run_state != "RUN_STATE_RUNNING"
+            fallback_recommended = bool(
+                health["quota_exhausted"]
+                or health["trailing_error"]
+                or (is_idle_or_stopped and not health["has_assistant_reply"])
+            )
             return {
                 "conversation_id": cid,
-                "title": (row["title"] if row and row["title"] else title),
+                "title": str(live_ann.get("title") or (row["title"] if row and row["title"] else title)),
                 "aliases": aliases_by_cid.get(cid, []),
-                "project_id": row["project_id"] if row else "",
+                "project_id": str(live_meta.get("projectId") or (row["project_id"] if row else "")),
                 "cwd": row["cwd"] if row else "",
-                "run_state": row["run_state"] if row else "",
+                "run_state": run_state,
+                "model": health["last_model"],
+                "has_assistant_reply": health["has_assistant_reply"],
+                "last_step_type": health["last_step_type"],
+                "last_step_status": health["last_step_status"],
+                "last_step_at": health["last_step_at"],
+                "last_error": health["last_error"],
+                "last_error_at": health["last_error_at"],
+                "trailing_error": health["trailing_error"],
+                "quota_exhausted": health["quota_exhausted"],
+                "fallback_recommended": fallback_recommended,
                 "listening": bool(bus_core.get_active_watchers(conn, cid)),
-                "updated_at": row["updated_at"] if row else "",
+                "updated_at": updated_at,
                 "recent_messages": tail,
             }
 
@@ -472,7 +497,7 @@ def handle_tool(name: str, args: dict) -> dict:
             }
             if args.get("project_id"):
                 payload["projectId"] = args["project_id"]
-            resp = bus_core.call_conversation_service("CreateConversation", payload, timeout=8.0)
+            resp, cs_err = bus_core.call_conversation_service_detailed("CreateConversation", payload, timeout=8.0)
             if resp and "conversation" in resp:
                 bus_core.sync_live_conversations(conn)
                 return {
@@ -480,6 +505,18 @@ def handle_tool(name: str, args: dict) -> dict:
                     "via": "conversation_service",
                     "resolved_model": resolved_model,
                     "conversation": resp["conversation"],
+                }
+            if cs_err and not cs_err.get("transport_error"):
+                return {
+                    "created": False,
+                    "queued": False,
+                    "via": "conversation_service",
+                    "resolved_model": resolved_model,
+                    "http_status": cs_err.get("http_status", 0),
+                    "error_code": cs_err.get("code", ""),
+                    "error": cs_err.get("message", ""),
+                    "quota_exhausted": bool(cs_err.get("quota_exhausted")),
+                    "fallback_recommended": True,
                 }
             cmd_id = "cmd_" + uuid.uuid4().hex[:12]
             now = bus_core.utc_now_iso()
