@@ -17,6 +17,7 @@ import uuid
 
 CURRENT_SCHEMA_VERSION = 3
 DEFAULT_SUPERVISE_TTL_MINUTES = 60
+DEFAULT_STALLED_RUNNING_SECONDS = 240.0
 _INITIALIZED_DB_PATHS: set[str] = set()
 
 DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "session-bus"
@@ -1035,9 +1036,65 @@ def compute_incomplete_stop(health: dict, run_state: str) -> bool:
     return not bool(health.get("last_meaningful_clean_assistant"))
 
 
+def compute_stalled_running(
+    health: dict,
+    run_state: str,
+    *,
+    threshold_seconds: float = DEFAULT_STALLED_RUNNING_SECONDS,
+    now_dt: datetime | None = None,
+    created_at: str = "",
+) -> tuple[bool, float | None]:
+    """Detect pseudo-RUN_STATE_RUNNING hangs (e.g. Claude 5h limit with no ERROR_MESSAGE).
+
+    Returns (is_stalled, frozen_seconds). Fires only when run_state == 'RUN_STATE_RUNNING'
+    and the runtime is waiting on the next model turn (last meaningful step is already DONE
+    on GENERIC/TOOL_RESULT/USER_INPUT/SYSTEM_MESSAGE, or 0 steps since created_at), so
+    genuinely long-running tool calls (status='RUNNING') are never false-flagged.
+    """
+    if run_state != "RUN_STATE_RUNNING":
+        return False, None
+    cur_dt = now_dt or datetime.now(timezone.utc)
+    valid_dts = [
+        dt
+        for dt in (
+            parse_iso_utc(health.get("last_step_at")),
+            parse_iso_utc(health.get("transcript_mtime_at")),
+        )
+        if dt is not None
+    ]
+    if not valid_dts:
+        created_dt = parse_iso_utc(created_at)
+        if created_dt is None:
+            return False, None
+        ref_dt = created_dt
+        waiting_on_model = True
+    else:
+        ref_dt = max(valid_dts)
+        m_type = str(health.get("last_meaningful_type") or health.get("last_step_type") or "")
+        m_status = str(health.get("last_meaningful_status") or health.get("last_step_status") or "")
+        waiting_on_model = (
+            (m_status == "DONE" and m_type in ("GENERIC", "TOOL_RESULT", "USER_INPUT", "SYSTEM_MESSAGE"))
+            or m_status in ("ERROR", "FAILED", "CANCELLED", "INVALID")
+        )
+    age = round(max(0.0, (cur_dt - ref_dt).total_seconds()), 1)
+    if not waiting_on_model:
+        return False, age
+    return (age >= float(threshold_seconds)), age
+
+
+def _get_transcript_mtime_iso(conversation_id: str) -> str:
+    tpath = BRAIN_DIR / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+    try:
+        st = tpath.stat()
+        return datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OSError:
+        return ""
+
+
 def inspect_transcript_health(conversation_id: str) -> dict:
     """Inspect recent transcript steps for model identity, completion, and quota/API errors."""
     exists, steps = _read_transcript_steps(conversation_id)
+    mtime_iso = _get_transcript_mtime_iso(conversation_id) if exists else ""
     if not exists or not steps:
         return {
             "exists": exists,
@@ -1045,6 +1102,7 @@ def inspect_transcript_health(conversation_id: str) -> dict:
             "last_step_type": "",
             "last_step_status": "",
             "last_step_at": "",
+            "transcript_mtime_at": mtime_iso,
             "last_meaningful_type": "",
             "last_meaningful_status": "",
             "last_meaningful_has_tool_calls": False,
@@ -1118,6 +1176,7 @@ def inspect_transcript_health(conversation_id: str) -> dict:
         "last_step_type": str(last_step.get("type", "") or ""),
         "last_step_status": str(last_step.get("status", "") or ""),
         "last_step_at": str(last_step.get("created_at", "") or ""),
+        "transcript_mtime_at": mtime_iso,
         "last_meaningful_type": str(meaningful.get("type", "") or ""),
         "last_meaningful_status": str(meaningful.get("status", "") or ""),
         "last_meaningful_has_tool_calls": bool(meaningful.get("tool_calls") or meaningful.get("toolCalls")),

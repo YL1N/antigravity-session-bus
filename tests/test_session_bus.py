@@ -504,6 +504,99 @@ class SessionBusTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_stalled_running_pseudo_running_hang_detection(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        import json
+        from unittest.mock import patch
+
+        brain_dir = Path(self._tmp.name) / "brain"
+        t0 = datetime(2026, 11, 29, 19, 14, 38, tzinfo=timezone.utc)
+        ts_iso = t0.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts_epoch = t0.timestamp()
+
+        # Case 1: Real 5h-limit freeze: GENERIC DONE + RUN_STATE_RUNNING + frozen >= 240s.
+        tpath_c = brain_dir / CID_C / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath_c.parent.mkdir(parents=True, exist_ok=True)
+        tpath_c.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "model": "claude-opus-5-5-high", "content": "Working..."}),
+                    json.dumps({"step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "Created At: now\nOK", "created_at": ts_iso}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.utime(tpath_c, (ts_epoch, ts_epoch))
+
+        with patch.object(bus_core, "BRAIN_DIR", brain_dir):
+            health_c = bus_core.inspect_transcript_health(CID_C)
+            # At +120s: not stalled yet (normal slow thinking window).
+            stalled_early, age_early = bus_core.compute_stalled_running(
+                health_c, "RUN_STATE_RUNNING", threshold_seconds=240.0, now_dt=t0 + timedelta(seconds=120)
+            )
+            self.assertFalse(stalled_early)
+            self.assertEqual(age_early, 120.0)
+
+            # At +260s: stalled_running=True!
+            stalled_late, age_late = bus_core.compute_stalled_running(
+                health_c, "RUN_STATE_RUNNING", threshold_seconds=240.0, now_dt=t0 + timedelta(seconds=260)
+            )
+            self.assertTrue(stalled_late)
+            self.assertEqual(age_late, 260.0)
+
+            # Case 2: Legit long-running tool (GENERIC status=RUNNING) must NOT false-alarm even at +600s!
+            tpath_d = brain_dir / CID_D / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath_d.parent.mkdir(parents=True, exist_ok=True)
+            tpath_d.write_text(
+                json.dumps({"step_index": 0, "type": "GENERIC", "source": "MODEL", "status": "RUNNING", "content": "Created At: now", "created_at": ts_iso})
+                + "\n",
+                encoding="utf-8",
+            )
+            os.utime(tpath_d, (ts_epoch, ts_epoch))
+            health_d = bus_core.inspect_transcript_health(CID_D)
+            stalled_tool, _ = bus_core.compute_stalled_running(
+                health_d, "RUN_STATE_RUNNING", threshold_seconds=240.0, now_dt=t0 + timedelta(seconds=600)
+            )
+            self.assertFalse(stalled_tool)
+
+            # Case 3: Router process_supervised_children fires one high-priority alert for stalled_running.
+            conn = bus_core.connect_db()
+            try:
+                bus_core.register_supervised_child(
+                    conn, CID_C, CID_A, model="claude-opus-5-5-high", title="Opus 5h Freeze", created_at=ts_iso
+                )
+                with patch.object(
+                    bus_core,
+                    "call_conversation_service_detailed",
+                    return_value=({"state": {"runState": "RUN_STATE_RUNNING"}}, None),
+                ):
+                    self.assertEqual(
+                        bus_router.process_supervised_children(
+                            conn, stalled_running_seconds=240.0, now_dt=t0 + timedelta(seconds=100)
+                        ),
+                        0,
+                    )
+                    self.assertEqual(
+                        bus_router.process_supervised_children(
+                            conn, stalled_running_seconds=240.0, now_dt=t0 + timedelta(seconds=250)
+                        ),
+                        1,
+                    )
+                    # Must not duplicate on next pass.
+                    self.assertEqual(
+                        bus_router.process_supervised_children(
+                            conn, stalled_running_seconds=240.0, now_dt=t0 + timedelta(seconds=300)
+                        ),
+                        0,
+                    )
+                inbox_a = bus_mcp.handle_tool("check_inbox", {"conversation_id": CID_A})
+                self.assertEqual(inbox_a["count"], 1)
+                self.assertIn("trigger_reason: stalled_running", inbox_a["messages"][0]["body"])
+                self.assertIn("stalled_running: True", inbox_a["messages"][0]["body"])
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,7 @@ HEARTBEAT_INTERVAL_SECONDS = 5.0
 SYNC_INTERVAL_SECONDS = 15.0
 SUPERVISE_INTERVAL_SECONDS = 5.0
 SUPERVISE_IDLE_GRACE_SECONDS = 10.0
+SUPERVISE_STALLED_RUNNING_SECONDS = bus_core.DEFAULT_STALLED_RUNNING_SECONDS
 MAX_PUSH_ATTEMPTS = 4
 MAX_BUSY_WAIT_SECONDS = 120.0
 AGENTAPI_SIGKILL_COOLDOWN_SECONDS = 60.0
@@ -344,9 +345,10 @@ def _sanitize_alert_field(value: str, max_len: int = 400) -> str:
 def process_supervised_children(
     conn,
     idle_grace_seconds: float = SUPERVISE_IDLE_GRACE_SECONDS,
+    stalled_running_seconds: float = SUPERVISE_STALLED_RUNNING_SECONDS,
     now_dt: datetime | None = None,
 ) -> int:
-    """Monitor supervised child sessions and alert parents fast on quota/error/mid-run stop."""
+    """Monitor supervised child sessions and alert parents fast on quota/error/mid-run stop/pseudo-RUNNING stall."""
     cur_dt = now_dt or datetime.now(timezone.utc)
     now_iso = cur_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     bus_core.cleanup_expired_supervised_children(conn, now_iso=now_iso)
@@ -374,6 +376,13 @@ def process_supervised_children(
             child_title = str(live_ann.get("title") or row["title"] or child_cid[:8])
             child_model = str(health.get("last_model") or row["model"] or "")
             incomplete_stop = bus_core.compute_incomplete_stop(health, run_state)
+            stalled_running, stalled_seconds = bus_core.compute_stalled_running(
+                health,
+                run_state,
+                threshold_seconds=stalled_running_seconds,
+                now_dt=cur_dt,
+                created_at=row["created_at"],
+            )
             is_idle_or_stopped = bool(run_state) and run_state != "RUN_STATE_RUNNING"
 
             trigger_reason = ""
@@ -392,6 +401,8 @@ def process_supervised_children(
             ):
                 run_state = "NOT_FOUND"
                 trigger_reason = "child_not_found"
+            elif stalled_running:
+                trigger_reason = "stalled_running"
             elif is_idle_or_stopped:
                 if not row["idle_since"]:
                     bus_core.update_supervised_child(conn, child_cid, idle_since=now_iso)
@@ -417,6 +428,7 @@ def process_supervised_children(
                 health["quota_exhausted"]
                 or health["trailing_error"]
                 or incomplete_stop
+                or stalled_running
                 or trigger_reason == "child_not_found"
                 or (is_idle_or_stopped and not health["has_assistant_reply"])
             )
@@ -426,7 +438,7 @@ def process_supervised_children(
             step_status = health.get("last_meaningful_status") or health.get("last_step_status") or "(none)"
             lines = [
                 "[SESSION-BUS SUPERVISED CHILD STOP ALERT]",
-                "A supervised child session stopped or hit an error without messaging this parent session.",
+                "A supervised child session stopped, stalled, or hit an error without messaging this parent session.",
                 "",
                 f"- child_conversation_id: {child_cid}",
                 f"- title: {safe_title}",
@@ -436,9 +448,12 @@ def process_supervised_children(
                 f"- quota_exhausted: {bool(health['quota_exhausted'])}",
                 f"- trailing_error: {bool(health['trailing_error'])}",
                 f"- incomplete_stop: {bool(incomplete_stop)}",
+                f"- stalled_running: {bool(stalled_running)}",
+                f"- stalled_seconds: {stalled_seconds if stalled_seconds is not None else '(n/a)'}",
                 f"- has_assistant_reply: {bool(health['has_assistant_reply'])}",
                 f"- last_step_type: {step_type}",
                 f"- last_step_status: {step_status}",
+                f"- last_step_at: {health.get('last_step_at') or '(none)'}",
                 f"- last_error: {safe_error}",
                 f"- fallback_recommended: {fallback_recommended}",
             ]

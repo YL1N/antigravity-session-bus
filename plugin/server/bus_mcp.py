@@ -382,10 +382,12 @@ def handle_tool(name: str, args: dict) -> dict:
             updated_at = str(live_state.get("updateTime") or (row["updated_at"] if row else "") or health["last_step_at"] or "")
             is_idle_or_stopped = bool(run_state) and run_state != "RUN_STATE_RUNNING"
             incomplete_stop = bus_core.compute_incomplete_stop(health, run_state)
+            stalled_running, stalled_seconds = bus_core.compute_stalled_running(health, run_state)
             fallback_recommended = bool(
                 health["quota_exhausted"]
                 or health["trailing_error"]
                 or incomplete_stop
+                or stalled_running
                 or (is_idle_or_stopped and not health["has_assistant_reply"])
             )
             return {
@@ -400,6 +402,7 @@ def handle_tool(name: str, args: dict) -> dict:
                 "last_step_type": health["last_step_type"],
                 "last_step_status": health["last_step_status"],
                 "last_step_at": health["last_step_at"],
+                "transcript_mtime_at": health["transcript_mtime_at"],
                 "last_meaningful_step_type": health["last_meaningful_type"],
                 "last_meaningful_step_status": health["last_meaningful_status"],
                 "last_error": health["last_error"],
@@ -407,6 +410,8 @@ def handle_tool(name: str, args: dict) -> dict:
                 "trailing_error": health["trailing_error"],
                 "quota_exhausted": health["quota_exhausted"],
                 "incomplete_stop": incomplete_stop,
+                "stalled_running": stalled_running,
+                "stalled_seconds": stalled_seconds,
                 "fallback_recommended": fallback_recommended,
                 "listening": bool(bus_core.get_active_watchers(conn, cid)),
                 "updated_at": updated_at,
