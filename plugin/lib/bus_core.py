@@ -1530,6 +1530,16 @@ def enqueue_message(
     run_with_db_retry(conn, _insert_msg)
     row = conn.execute("SELECT * FROM messages WHERE msg_id = ?", (msg_id,)).fetchone()
     result = dict(row)
-    result["target_listening"] = bool(get_active_watchers(conn, to_cid))
+    result["target_listening"] = bool(target_listening)
+    result["push_ready"] = bool(push_ready)
     result["router_health"] = get_router_health(conn)
+    if delivery_mode in ("auto", "push") and not target_listening and not push_ready:
+        router_err = str((result["router_health"] or {}).get("last_error") or "").strip()
+        reason = f" ({router_err})" if router_err else ""
+        result["delivery_warning"] = (
+            f"Target conversation has no active watcher (e.g. paused/idle) and native agentapi push is "
+            f"currently unavailable{reason}. Message is safely stored and will be injected via the "
+            "PreInvocation hook on the target's next turn (or call ask_project_session with "
+            "force_spawn_helper=True for an immediate read-only cross-project answer)."
+        )
     return result

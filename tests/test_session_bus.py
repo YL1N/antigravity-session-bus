@@ -597,6 +597,33 @@ class SessionBusTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_agentapi_cmd_resolution_and_delivery_warning(self) -> None:
+        from unittest.mock import patch
+
+        fake_ls = Path(self._tmp.name) / "language_server"
+        fake_ls.write_text("#!/bin/sh\n", encoding="utf-8")
+        with patch.dict(os.environ, {"ANTIGRAVITY_AGENTAPI_EXE": str(fake_ls)}):
+            self.assertEqual(bus_router.find_agentapi_cmd(), [str(fake_ls), "agentapi"])
+
+        fake_wrapper = Path(self._tmp.name) / "agentapi"
+        fake_wrapper.write_text("#!/bin/sh\n", encoding="utf-8")
+        with patch.dict(os.environ, {"ANTIGRAVITY_AGENTAPI_EXE": str(fake_wrapper)}):
+            self.assertEqual(bus_router.find_agentapi_cmd(), [str(fake_wrapper)])
+
+        # When target has no watcher and router push is not ready, send_session_message surfaces delivery_warning.
+        res = bus_mcp.handle_tool(
+            "send_session_message",
+            {
+                "from_conversation_id": CID_A,
+                "to": CID_B,
+                "message": "Wake paused target",
+                "delivery_mode": "push",
+            },
+        )
+        self.assertFalse(res["target_listening"])
+        self.assertFalse(res["push_ready"])
+        self.assertIn("PreInvocation hook", res.get("delivery_warning", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

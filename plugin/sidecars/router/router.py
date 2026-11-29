@@ -31,7 +31,7 @@ SUPERVISE_IDLE_GRACE_SECONDS = 10.0
 SUPERVISE_STALLED_RUNNING_SECONDS = bus_core.DEFAULT_STALLED_RUNNING_SECONDS
 MAX_PUSH_ATTEMPTS = 4
 MAX_BUSY_WAIT_SECONDS = 120.0
-AGENTAPI_SIGKILL_COOLDOWN_SECONDS = 60.0
+AGENTAPI_SIGKILL_COOLDOWN_SECONDS = 600.0
 RUNNING = True
 BUSY_WAIT_STARTED: dict[str, float] = {}
 AGENTAPI_COOLDOWN_UNTIL = 0.0
@@ -47,8 +47,20 @@ def log(msg: str) -> None:
     sys.stderr.flush()
 
 
+def find_agentapi_cmd() -> list[str]:
+    """Resolve official Antigravity agentapi command (matches built-in Sidecars)."""
+    exe = (os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or "").strip()
+    if exe and os.path.exists(exe):
+        if Path(exe).name.lower().startswith("agentapi"):
+            return [exe]
+        return [exe, "agentapi"]
+    which = shutil.which("agentapi") or ""
+    return [which] if which else []
+
+
 def find_agentapi() -> str:
-    return shutil.which("agentapi") or ""
+    cmd = find_agentapi_cmd()
+    return cmd[0] if cmd else ""
 
 
 def update_heartbeat(
@@ -115,9 +127,10 @@ def target_is_running(target_cid: str) -> bool:
 
 
 def push_via_agentapi(
-    agentapi_bin: str, target_cid: str, formatted_prompt: str, title: str = ""
+    agentapi_cmd: str | list[str], target_cid: str, formatted_prompt: str, title: str = ""
 ) -> tuple[bool, str]:
-    cmd = [agentapi_bin, "send-message"]
+    base = [agentapi_cmd] if isinstance(agentapi_cmd, str) else list(agentapi_cmd)
+    cmd = [*base, "send-message"]
     if title:
         cmd.append(f"--title={title[:120]}")
     cmd.extend([target_cid, formatted_prompt])
@@ -135,12 +148,21 @@ def push_via_agentapi(
 
     out = (proc.stdout or "").strip()
     err = (proc.stderr or "").strip()
+    if proc.returncode == -9 or proc.returncode == 137:
+        detail = (
+            "rc=-9 (macOS SIGKILL / Code Signature Invalid on Antigravity agentapi binary; "
+            "watcher & PreInvocation hook fallback active)"
+        )
+        return False, detail
     detail = " | ".join(p for p in [f"rc={proc.returncode}", out[:300], err[:300]] if p)
     return proc.returncode == 0, detail
 
 
-def process_queued_messages(conn, agentapi_bin: str) -> tuple[int, int, str]:
+def process_queued_messages(conn, agentapi_cmd: str | list[str]) -> tuple[int, int, str]:
     global AGENTAPI_COOLDOWN_UNTIL
+    cmd_list = [agentapi_cmd] if isinstance(agentapi_cmd, str) and agentapi_cmd else (
+        list(agentapi_cmd) if isinstance(agentapi_cmd, list) else []
+    )
     rows = conn.execute(
         """
         SELECT * FROM messages
@@ -179,7 +201,7 @@ def process_queued_messages(conn, agentapi_bin: str) -> tuple[int, int, str]:
             conn.commit()
             continue
 
-        if not agentapi_bin:
+        if not cmd_list:
             now = bus_core.utc_now_iso()
             last_err = "agentapi binary not found on Sidecar PATH"
             conn.execute(
@@ -208,7 +230,7 @@ def process_queued_messages(conn, agentapi_bin: str) -> tuple[int, int, str]:
         sender_label = msg.get("from_title") or msg["from_conversation_id"][:8]
         subj = msg.get("subject") or ("Reply" if msg.get("in_reply_to") else "Cross-session message")
         push_title = f"Session Bus · {sender_label}: {subj}"
-        ok, detail = push_via_agentapi(agentapi_bin, target_cid, prompt, title=push_title)
+        ok, detail = push_via_agentapi(cmd_list, target_cid, prompt, title=push_title)
         now = bus_core.utc_now_iso()
         if ok:
             AGENTAPI_COOLDOWN_UNTIL = 0.0
@@ -254,7 +276,10 @@ def process_queued_messages(conn, agentapi_bin: str) -> tuple[int, int, str]:
     return pushed, failed, last_err
 
 
-def process_queued_commands(conn, agentapi_bin: str) -> None:
+def process_queued_commands(conn, agentapi_cmd: str | list[str]) -> None:
+    cmd_list = [agentapi_cmd] if isinstance(agentapi_cmd, str) and agentapi_cmd else (
+        list(agentapi_cmd) if isinstance(agentapi_cmd, list) else []
+    )
     rows = conn.execute(
         "SELECT * FROM commands WHERE status = 'queued' ORDER BY created_at ASC LIMIT 5"
     ).fetchall()
@@ -307,9 +332,9 @@ def process_queued_commands(conn, agentapi_bin: str) -> None:
                 conn.commit()
                 log(f"Command {cmd_id} rejected by CreateConversation: {cs_err.get('code')} {cs_err.get('message')}")
                 continue
-            if agentapi_bin:
+            if cmd_list:
                 proc = subprocess.run(
-                    [agentapi_bin, "new-conversation", "--", payload["prompt"]],
+                    [*cmd_list, "new-conversation", "--", payload["prompt"]],
                     capture_output=True,
                     text=True,
                     timeout=30,
@@ -496,9 +521,10 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
     started_at = bus_core.utc_now_iso()
-    agentapi_bin = find_agentapi()
+    agentapi_cmd = find_agentapi_cmd()
+    agentapi_label = " ".join(agentapi_cmd)
     log(
-        f"Starting router pid={os.getpid()} agentapi={agentapi_bin!r} "
+        f"Starting router pid={os.getpid()} agentapi={agentapi_label!r} "
         f"has_ls_api={bus_core.ls_api_available()}"
     )
 
@@ -515,18 +541,19 @@ def main() -> None:
                 if now_mono - last_sync >= SYNC_INTERVAL_SECONDS:
                     bus_core.sync_live_conversations(conn, include_archived=False)
                     last_sync = now_mono
-                if not agentapi_bin:
-                    agentapi_bin = find_agentapi()
+                if not agentapi_cmd:
+                    agentapi_cmd = find_agentapi_cmd()
+                    agentapi_label = " ".join(agentapi_cmd)
                 if now_mono - last_supervise >= SUPERVISE_INTERVAL_SECONDS:
                     process_supervised_children(conn)
                     last_supervise = now_mono
-                pushed, failed, err = process_queued_messages(conn, agentapi_bin)
-                process_queued_commands(conn, agentapi_bin)
+                pushed, failed, err = process_queued_messages(conn, agentapi_cmd)
+                process_queued_commands(conn, agentapi_cmd)
                 if pushed > 0 or failed > 0 or err or (now_mono - last_beat >= HEARTBEAT_INTERVAL_SECONDS):
                     update_heartbeat(
                         conn,
                         started_at,
-                        agentapi_bin,
+                        agentapi_label,
                         err,
                         pushed,
                         failed,
