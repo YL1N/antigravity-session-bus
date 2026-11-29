@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -15,7 +15,8 @@ import urllib.error
 import urllib.request
 import uuid
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
+DEFAULT_SUPERVISE_TTL_MINUTES = 60
 _INITIALIZED_DB_PATHS: set[str] = set()
 
 DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "session-bus"
@@ -46,6 +47,15 @@ SECRET_PATTERNS = [
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_utc(ts: str | None) -> datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return datetime.strptime(ts.strip(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def get_data_dir() -> Path:
@@ -229,6 +239,22 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             conversation_id TEXT PRIMARY KEY,
             last_prompted_ts REAL NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS supervised_children (
+            child_conversation_id TEXT PRIMARY KEY,
+            parent_conversation_id TEXT NOT NULL,
+            model TEXT DEFAULT '',
+            title TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            idle_since TEXT DEFAULT '',
+            notified INTEGER DEFAULT 0,
+            resolution TEXT DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_supervised_active
+            ON supervised_children (notified, expires_at);
         """
     )
     # Lightweight schema migration for existing DBs
@@ -487,7 +513,9 @@ def ls_api_available() -> bool:
 
 QUOTA_OR_CAPACITY_RE = re.compile(
     r"(quota|resource_exhausted|rate[\s_-]?limit|too many requests|\b429\b|capacity|exhausted|"
-    r"overloaded|usage limit|weekly limit|credit|no capacity|model.*unavailable|unavailable)",
+    r"overloaded|usage[\s_-]?limit|weekly[\s_-]?limit|daily[\s_-]?limit|hit your limit|"
+    r"reached your limit|limit reached|limit exceeded|try again later|credit|no capacity|"
+    r"model.*unavailable|unavailable)",
     re.IGNORECASE,
 )
 
@@ -972,6 +1000,41 @@ def read_transcript_tail(conversation_id: str, tail_messages: int = 12, max_char
     return messages[-max(1, min(tail_messages, 50)) :]
 
 
+def _is_clean_assistant_final_step(step: dict) -> bool:
+    """Return True only when a transcript step is a completed, text-only assistant reply."""
+    source = str(step.get("source", "") or "")
+    stype = str(step.get("type", "") or "")
+    status = str(step.get("status", "") or "")
+    if status in ("ERROR", "FAILED", "CANCELLED", "INVALID", "RUNNING", "PENDING"):
+        return False
+    if _extract_step_error_text(step):
+        return False
+    if source == "MODEL" and stype == "PLANNER_RESPONSE":
+        if step.get("tool_calls") or step.get("toolCalls"):
+            return False
+        content = step.get("content", "")
+        return isinstance(content, str) and bool(content.strip())
+    if stype == "assistant":
+        blocks = step.get("message", {}).get("content", [])
+        if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
+            return False
+        parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+        return any(isinstance(p, str) and p.strip() for p in parts)
+    return False
+
+
+def compute_incomplete_stop(health: dict, run_state: str) -> bool:
+    """Return True when a conversation is idle/stopped without ending on a clean text-only assistant reply."""
+    is_idle_or_stopped = bool(run_state) and run_state != "RUN_STATE_RUNNING"
+    if not is_idle_or_stopped:
+        return False
+    if not health.get("exists") or int(health.get("step_count_tail") or 0) == 0:
+        return True
+    if health.get("trailing_error") or health.get("quota_exhausted"):
+        return True
+    return not bool(health.get("last_meaningful_clean_assistant"))
+
+
 def inspect_transcript_health(conversation_id: str) -> dict:
     """Inspect recent transcript steps for model identity, completion, and quota/API errors."""
     exists, steps = _read_transcript_steps(conversation_id)
@@ -982,8 +1045,13 @@ def inspect_transcript_health(conversation_id: str) -> dict:
             "last_step_type": "",
             "last_step_status": "",
             "last_step_at": "",
+            "last_meaningful_type": "",
+            "last_meaningful_status": "",
+            "last_meaningful_has_tool_calls": False,
+            "last_meaningful_clean_assistant": False,
             "last_model": "",
             "has_assistant_reply": False,
+            "last_assistant_text": "",
             "last_error": "",
             "last_error_at": "",
             "last_error_step_index": None,
@@ -993,16 +1061,20 @@ def inspect_transcript_health(conversation_id: str) -> dict:
 
     last_model = ""
     has_assistant_reply = False
+    last_assistant_text = ""
     last_error = ""
     last_error_at = ""
     last_error_step_index = None
     trailing_error = False
     trailing_quota = False
+    last_meaningful_step = None
 
     for step in steps:
         source = str(step.get("source", "") or "")
         stype = str(step.get("type", "") or "")
         status = str(step.get("status", "") or "")
+        if stype != "CHECKPOINT":
+            last_meaningful_step = step
         if isinstance(step.get("model"), str) and step["model"].strip():
             last_model = step["model"].strip()
         err_text = _extract_step_error_text(step)
@@ -1030,22 +1102,177 @@ def inspect_transcript_health(conversation_id: str) -> dict:
                 has_assistant_reply = True
                 trailing_error = False
                 trailing_quota = False
+                if _is_clean_assistant_final_step(step):
+                    if stype == "assistant":
+                        blocks = step.get("message", {}).get("content", [])
+                        parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+                        last_assistant_text = "\n".join(p for p in parts if p).strip()[:240]
+                    elif isinstance(content, str):
+                        last_assistant_text = content.strip()[:240]
 
     last_step = steps[-1]
+    meaningful = last_meaningful_step or last_step
     return {
         "exists": True,
         "step_count_tail": len(steps),
         "last_step_type": str(last_step.get("type", "") or ""),
         "last_step_status": str(last_step.get("status", "") or ""),
         "last_step_at": str(last_step.get("created_at", "") or ""),
+        "last_meaningful_type": str(meaningful.get("type", "") or ""),
+        "last_meaningful_status": str(meaningful.get("status", "") or ""),
+        "last_meaningful_has_tool_calls": bool(meaningful.get("tool_calls") or meaningful.get("toolCalls")),
+        "last_meaningful_clean_assistant": _is_clean_assistant_final_step(meaningful),
         "last_model": last_model,
         "has_assistant_reply": has_assistant_reply,
+        "last_assistant_text": last_assistant_text,
         "last_error": last_error,
         "last_error_at": last_error_at,
         "last_error_step_index": last_error_step_index,
         "trailing_error": trailing_error,
         "quota_exhausted": trailing_quota,
     }
+
+
+def register_supervised_child(
+    conn: sqlite3.Connection,
+    child_conversation_id: str,
+    parent_conversation_id: str,
+    model: str = "",
+    title: str = "",
+    ttl_minutes: int = DEFAULT_SUPERVISE_TTL_MINUTES,
+    created_at: str = "",
+) -> dict:
+    """Register a child->parent supervision record for fast Router stop/error callbacks."""
+    child_cid = (child_conversation_id or "").strip()
+    if not UUID_RE.match(child_cid):
+        raise ValueError(f"child_conversation_id must be a valid UUID, got: {child_cid!r}")
+    parent_cid, _ = resolve_target(conn, parent_conversation_id)
+    if parent_cid == child_cid:
+        raise ValueError("parent_conversation_id cannot equal child_conversation_id.")
+    ttl = max(5, min(int(ttl_minutes or DEFAULT_SUPERVISE_TTL_MINUTES), 360))
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    created = created_at or now
+    expires = (now_dt + timedelta(minutes=ttl)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _op() -> None:
+        conn.execute(
+            """
+            INSERT INTO supervised_children (
+                child_conversation_id, parent_conversation_id, model, title,
+                created_at, expires_at, idle_since, notified, resolution, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, '', 0, '', ?)
+            ON CONFLICT(child_conversation_id) DO UPDATE SET
+                parent_conversation_id = excluded.parent_conversation_id,
+                model = excluded.model,
+                title = excluded.title,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at,
+                idle_since = '',
+                notified = 0,
+                resolution = '',
+                updated_at = excluded.updated_at
+            """,
+            (child_cid, parent_cid, (model or "").strip(), (title or "").strip()[:200], created, expires, now),
+        )
+        conn.commit()
+
+    run_with_db_retry(conn, _op)
+    row = conn.execute(
+        "SELECT * FROM supervised_children WHERE child_conversation_id = ?",
+        (child_cid,),
+    ).fetchone()
+    return dict(row) if row else {
+        "child_conversation_id": child_cid,
+        "parent_conversation_id": parent_cid,
+        "created_at": created,
+        "expires_at": expires,
+        "notified": 0,
+    }
+
+
+def cleanup_expired_supervised_children(conn: sqlite3.Connection, now_iso: str = "") -> int:
+    cutoff = now_iso or utc_now_iso()
+
+    def _op() -> int:
+        cur = conn.execute("DELETE FROM supervised_children WHERE expires_at <= ?", (cutoff,))
+        conn.commit()
+        return int(cur.rowcount or 0)
+
+    return int(run_with_db_retry(conn, _op))
+
+
+def list_active_supervised_children(conn: sqlite3.Connection, now_iso: str = "") -> list[dict]:
+    cutoff = now_iso or utc_now_iso()
+    rows = run_with_db_retry(
+        conn,
+        lambda: conn.execute(
+            """
+            SELECT * FROM supervised_children
+            WHERE notified = 0 AND expires_at > ?
+            ORDER BY created_at ASC
+            """,
+            (cutoff,),
+        ).fetchall(),
+    )
+    return [dict(r) for r in rows]
+
+
+def has_child_messaged_parent(
+    conn: sqlite3.Connection,
+    child_conversation_id: str,
+    parent_conversation_id: str,
+    since_iso: str = "",
+) -> bool:
+    row = run_with_db_retry(
+        conn,
+        lambda: conn.execute(
+            """
+            SELECT 1 FROM messages
+            WHERE from_conversation_id = ?
+              AND to_conversation_id = ?
+              AND created_at >= ?
+              AND COALESCE(idempotency_key, '') NOT LIKE 'child-stop:%'
+            LIMIT 1
+            """,
+            (child_conversation_id, parent_conversation_id, since_iso or ""),
+        ).fetchone(),
+    )
+    return row is not None
+
+
+def update_supervised_child(
+    conn: sqlite3.Connection,
+    child_conversation_id: str,
+    *,
+    idle_since: str | None = None,
+    notified: int | None = None,
+    resolution: str | None = None,
+) -> None:
+    sets: list[str] = []
+    params: list = []
+    if idle_since is not None:
+        sets.append("idle_since = ?")
+        params.append(idle_since)
+    if notified is not None:
+        sets.append("notified = ?")
+        params.append(int(notified))
+    if resolution is not None:
+        sets.append("resolution = ?")
+        params.append(resolution[:120])
+    if not sets:
+        return
+    sets.append("updated_at = ?")
+    params.append(utc_now_iso())
+    params.append(child_conversation_id)
+    sql = f"UPDATE supervised_children SET {', '.join(sets)} WHERE child_conversation_id = ?"
+
+    def _op() -> None:
+        conn.execute(sql, params)
+        conn.commit()
+
+    run_with_db_retry(conn, _op)
 
 
 def format_cross_session_prompt(msg: dict) -> str:

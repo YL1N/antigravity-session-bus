@@ -85,7 +85,8 @@ TOOLS = [
         "name": "get_session",
         "description": (
             "Inspect a target conversation (by UUID, alias, or unambiguous title): metadata, "
-            "run_state, and recent user/assistant messages from its transcript."
+            "live run_state, model, health diagnostics (incomplete_stop, trailing_error, quota_exhausted, "
+            "fallback_recommended), and recent user/assistant/error messages from its transcript."
         ),
         "inputSchema": {
             "type": "object",
@@ -200,7 +201,10 @@ TOOLS = [
         "name": "start_session",
         "description": (
             "Create a brand-new Antigravity conversation in a specified project with an initial prompt. "
-            "Uses ConversationService directly if available, otherwise delegates to the Sidecar."
+            "Uses ConversationService directly if available, otherwise delegates to the Sidecar. "
+            "Optionally pass parent_conversation_id so the Session Bus Router monitors the child and "
+            "pushes a fast one-time alert to the parent if the child hits a quota/API error or stops "
+            "without reporting back."
         ),
         "inputSchema": {
             "type": "object",
@@ -220,6 +224,26 @@ TOOLS = [
                         "('opus-5.5' / 'claude-opus-5.5' -> 'claude-opus-5-5-high', "
                         "'opus-5.5-medium', 'opus-5.5-low', 'sonnet-5.5')."
                     ),
+                },
+                "parent_conversation_id": {
+                    "type": "string",
+                    "default": "",
+                    "description": (
+                        "Optional parent conversation_id (or alias) to receive a fast one-time Router alert "
+                        "if this child hits a quota/API error or exits RUN_STATE_RUNNING without messaging the parent."
+                    ),
+                },
+                "notify_parent_on_stop": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When parent_conversation_id is set, enable fast Router stop/error alert to parent (default true).",
+                },
+                "supervise_ttl_minutes": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "maximum": 360,
+                    "default": 60,
+                    "description": "Auto-expiry TTL in minutes for child-stop supervision (default 60).",
                 },
             },
             "required": ["prompt"],
@@ -299,6 +323,7 @@ def handle_tool(name: str, args: dict) -> dict:
                 "mcp_has_ls_api": bus_core.ls_api_available(),
                 "router": bus_core.get_router_health(conn),
                 "active_watchers": bus_core.get_active_watchers(conn),
+                "supervised_children_active": len(bus_core.list_active_supervised_children(conn)),
                 "message_counts": counts,
                 "aliases": aliases,
                 "recent_messages": recent,
@@ -356,9 +381,11 @@ def handle_tool(name: str, args: dict) -> dict:
             run_state = str(live_state.get("runState") or (row["run_state"] if row else "") or "")
             updated_at = str(live_state.get("updateTime") or (row["updated_at"] if row else "") or health["last_step_at"] or "")
             is_idle_or_stopped = bool(run_state) and run_state != "RUN_STATE_RUNNING"
+            incomplete_stop = bus_core.compute_incomplete_stop(health, run_state)
             fallback_recommended = bool(
                 health["quota_exhausted"]
                 or health["trailing_error"]
+                or incomplete_stop
                 or (is_idle_or_stopped and not health["has_assistant_reply"])
             )
             return {
@@ -373,10 +400,13 @@ def handle_tool(name: str, args: dict) -> dict:
                 "last_step_type": health["last_step_type"],
                 "last_step_status": health["last_step_status"],
                 "last_step_at": health["last_step_at"],
+                "last_meaningful_step_type": health["last_meaningful_type"],
+                "last_meaningful_step_status": health["last_meaningful_status"],
                 "last_error": health["last_error"],
                 "last_error_at": health["last_error_at"],
                 "trailing_error": health["trailing_error"],
                 "quota_exhausted": health["quota_exhausted"],
+                "incomplete_stop": incomplete_stop,
                 "fallback_recommended": fallback_recommended,
                 "listening": bool(bus_core.get_active_watchers(conn, cid)),
                 "updated_at": updated_at,
@@ -488,6 +518,12 @@ def handle_tool(name: str, args: dict) -> dict:
             secret_hit = bus_core.detect_secret(args["prompt"])
             if secret_hit:
                 raise ValueError(f"Blocked: prompt appears to contain credential ({secret_hit}).")
+            parent_raw = str(args.get("parent_conversation_id") or "").strip()
+            notify_parent = bool(args.get("notify_parent_on_stop", True))
+            ttl_minutes = int(args.get("supervise_ttl_minutes", bus_core.DEFAULT_SUPERVISE_TTL_MINUTES))
+            parent_cid = ""
+            if parent_raw:
+                parent_cid, _ = bus_core.resolve_target(conn, parent_raw)
             resolved_model = bus_core.resolve_model_alias(args.get("model", "flash"))
             payload = {
                 "title": args.get("title", ""),
@@ -497,15 +533,33 @@ def handle_tool(name: str, args: dict) -> dict:
             }
             if args.get("project_id"):
                 payload["projectId"] = args["project_id"]
+            started_iso = bus_core.utc_now_iso()
             resp, cs_err = bus_core.call_conversation_service_detailed("CreateConversation", payload, timeout=8.0)
             if resp and "conversation" in resp:
                 bus_core.sync_live_conversations(conn)
-                return {
+                child_cid = str((resp.get("conversation") or {}).get("id") or "")
+                supervised_rec = None
+                if parent_cid and notify_parent and child_cid:
+                    supervised_rec = bus_core.register_supervised_child(
+                        conn,
+                        child_conversation_id=child_cid,
+                        parent_conversation_id=parent_cid,
+                        model=resolved_model,
+                        title=args.get("title", ""),
+                        ttl_minutes=ttl_minutes,
+                        created_at=started_iso,
+                    )
+                out = {
                     "created": True,
                     "via": "conversation_service",
                     "resolved_model": resolved_model,
+                    "supervised": bool(supervised_rec),
                     "conversation": resp["conversation"],
                 }
+                if supervised_rec:
+                    out["parent_conversation_id"] = parent_cid
+                    out["supervise_expires_at"] = supervised_rec["expires_at"]
+                return out
             if cs_err and not cs_err.get("transport_error"):
                 return {
                     "created": False,
@@ -522,6 +576,11 @@ def handle_tool(name: str, args: dict) -> dict:
             now = bus_core.utc_now_iso()
             queued_args = dict(args)
             queued_args["model"] = resolved_model
+            if parent_cid:
+                queued_args["parent_conversation_id"] = parent_cid
+                queued_args["notify_parent_on_stop"] = notify_parent
+                queued_args["supervise_ttl_minutes"] = ttl_minutes
+                queued_args["registered_at"] = started_iso
             conn.execute(
                 """
                 INSERT INTO commands (cmd_id, cmd_type, payload_json, status, created_at, updated_at)
@@ -535,6 +594,7 @@ def handle_tool(name: str, args: dict) -> dict:
                 "queued": True,
                 "cmd_id": cmd_id,
                 "via": "sidecar_queue",
+                "supervised": bool(parent_cid and notify_parent),
                 "router": bus_core.get_router_health(conn),
             }
 

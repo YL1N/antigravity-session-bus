@@ -8,6 +8,7 @@ queued cross-project messages to target conversations via the official
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,8 @@ import bus_core  # noqa: E402
 POLL_INTERVAL_SECONDS = 1.0
 HEARTBEAT_INTERVAL_SECONDS = 5.0
 SYNC_INTERVAL_SECONDS = 15.0
+SUPERVISE_INTERVAL_SECONDS = 5.0
+SUPERVISE_IDLE_GRACE_SECONDS = 10.0
 MAX_PUSH_ATTEMPTS = 4
 MAX_BUSY_WAIT_SECONDS = 120.0
 AGENTAPI_SIGKILL_COOLDOWN_SECONDS = 60.0
@@ -271,6 +274,23 @@ def process_queued_commands(conn, agentapi_bin: str) -> None:
                 cs_body["projectId"] = payload["project_id"]
             resp, cs_err = bus_core.call_conversation_service_detailed("CreateConversation", cs_body, timeout=10.0)
             if resp and "conversation" in resp:
+                child_cid = str((resp.get("conversation") or {}).get("id") or "")
+                parent_cid = str(payload.get("parent_conversation_id") or "").strip()
+                if child_cid and parent_cid and bool(payload.get("notify_parent_on_stop", True)):
+                    try:
+                        bus_core.register_supervised_child(
+                            conn,
+                            child_conversation_id=child_cid,
+                            parent_conversation_id=parent_cid,
+                            model=cs_body["model"],
+                            title=cs_body["title"],
+                            ttl_minutes=int(
+                                payload.get("supervise_ttl_minutes", bus_core.DEFAULT_SUPERVISE_TTL_MINUTES)
+                            ),
+                            created_at=str(payload.get("registered_at") or now),
+                        )
+                    except Exception as exc:
+                        log(f"Failed to register supervision for {child_cid}: {exc}")
                 conn.execute(
                     "UPDATE commands SET status='done', result_json=?, updated_at=? WHERE cmd_id=?",
                     (json.dumps(resp, ensure_ascii=False), now, cmd_id),
@@ -312,6 +332,151 @@ def process_queued_commands(conn, agentapi_bin: str) -> None:
                 conn.commit()
 
 
+def _sanitize_alert_field(value: str, max_len: int = 400) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if bus_core.detect_secret(text):
+        return "[redacted: matched credential-like pattern]"
+    return text[:max_len]
+
+
+def process_supervised_children(
+    conn,
+    idle_grace_seconds: float = SUPERVISE_IDLE_GRACE_SECONDS,
+    now_dt: datetime | None = None,
+) -> int:
+    """Monitor supervised child sessions and alert parents fast on quota/error/mid-run stop."""
+    cur_dt = now_dt or datetime.now(timezone.utc)
+    now_iso = cur_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    bus_core.cleanup_expired_supervised_children(conn, now_iso=now_iso)
+    rows = bus_core.list_active_supervised_children(conn, now_iso=now_iso)
+    if not rows:
+        return 0
+
+    alerted = 0
+    for row in rows:
+        child_cid = row["child_conversation_id"]
+        parent_cid = row["parent_conversation_id"]
+        try:
+            if bus_core.has_child_messaged_parent(conn, child_cid, parent_cid, since_iso=row["created_at"]):
+                bus_core.update_supervised_child(conn, child_cid, notified=1, resolution="child_reported")
+                log(f"Supervised child {child_cid} already messaged parent {parent_cid}; closing cleanly.")
+                continue
+
+            live_conv, cs_err = bus_core.call_conversation_service_detailed(
+                "GetConversation", {"conversationId": child_cid}, timeout=2.5
+            )
+            health = bus_core.inspect_transcript_health(child_cid)
+            live_state = (live_conv.get("state") if isinstance(live_conv, dict) else None) or {}
+            live_ann = (live_conv.get("annotations") if isinstance(live_conv, dict) else None) or {}
+            run_state = str(live_state.get("runState") or "")
+            child_title = str(live_ann.get("title") or row["title"] or child_cid[:8])
+            child_model = str(health.get("last_model") or row["model"] or "")
+            incomplete_stop = bus_core.compute_incomplete_stop(health, run_state)
+            is_idle_or_stopped = bool(run_state) and run_state != "RUN_STATE_RUNNING"
+
+            trigger_reason = ""
+            if health["quota_exhausted"]:
+                trigger_reason = "quota_exhausted"
+            elif health["trailing_error"]:
+                trigger_reason = "trailing_error"
+            elif (
+                live_conv is None
+                and cs_err
+                and not cs_err.get("transport_error")
+                and (
+                    cs_err.get("http_status") == 404
+                    or "not_found" in str(cs_err.get("code", "")).lower()
+                )
+            ):
+                run_state = "NOT_FOUND"
+                trigger_reason = "child_not_found"
+            elif is_idle_or_stopped:
+                if not row["idle_since"]:
+                    bus_core.update_supervised_child(conn, child_cid, idle_since=now_iso)
+                    continue
+                idle_dt = bus_core.parse_iso_utc(row["idle_since"])
+                idle_secs = (cur_dt - idle_dt).total_seconds() if idle_dt else idle_grace_seconds
+                if idle_secs >= idle_grace_seconds:
+                    trigger_reason = "incomplete_stop_idle" if incomplete_stop else "idle_without_parent_report"
+                else:
+                    continue
+            elif run_state == "RUN_STATE_RUNNING" and row["idle_since"]:
+                bus_core.update_supervised_child(conn, child_cid, idle_since="")
+                continue
+            else:
+                continue
+
+            # Final race check right before enqueuing alert.
+            if bus_core.has_child_messaged_parent(conn, child_cid, parent_cid, since_iso=row["created_at"]):
+                bus_core.update_supervised_child(conn, child_cid, notified=1, resolution="child_reported")
+                continue
+
+            fallback_recommended = bool(
+                health["quota_exhausted"]
+                or health["trailing_error"]
+                or incomplete_stop
+                or trigger_reason == "child_not_found"
+                or (is_idle_or_stopped and not health["has_assistant_reply"])
+            )
+            safe_title = _sanitize_alert_field(child_title, 120) or child_cid[:8]
+            safe_error = _sanitize_alert_field(health.get("last_error", ""), 400) or "(none)"
+            step_type = health.get("last_meaningful_type") or health.get("last_step_type") or "(none)"
+            step_status = health.get("last_meaningful_status") or health.get("last_step_status") or "(none)"
+            lines = [
+                "[SESSION-BUS SUPERVISED CHILD STOP ALERT]",
+                "A supervised child session stopped or hit an error without messaging this parent session.",
+                "",
+                f"- child_conversation_id: {child_cid}",
+                f"- title: {safe_title}",
+                f"- model: {child_model or '(unknown)'}",
+                f"- trigger_reason: {trigger_reason}",
+                f"- run_state: {run_state or '(unknown)'}",
+                f"- quota_exhausted: {bool(health['quota_exhausted'])}",
+                f"- trailing_error: {bool(health['trailing_error'])}",
+                f"- incomplete_stop: {bool(incomplete_stop)}",
+                f"- has_assistant_reply: {bool(health['has_assistant_reply'])}",
+                f"- last_step_type: {step_type}",
+                f"- last_step_status: {step_status}",
+                f"- last_error: {safe_error}",
+                f"- fallback_recommended: {fallback_recommended}",
+            ]
+            if health.get("last_assistant_text"):
+                snippet = _sanitize_alert_field(health["last_assistant_text"], 220).replace("\n", " ")
+                lines.append(f"- last_assistant_snippet: {snippet}")
+            lines.extend(
+                [
+                    "",
+                    "Recommended action: inspect partial on-disk outputs and/or call "
+                    f"`get_session(target={child_cid!r}, tail_messages=8)` to recover checkpoint progress "
+                    "or immediately fall back to your primary workflow instead of waiting for a long watchdog timer.",
+                ]
+            )
+            bus_core.enqueue_message(
+                conn,
+                from_conversation_id=child_cid,
+                to=parent_cid,
+                subject=f"[Child Stop Alert] {safe_title[:60]} ({trigger_reason})",
+                message="\n".join(lines),
+                expect_reply=False,
+                priority="high",
+                delivery_mode="auto",
+                idempotency_key=f"child-stop:{child_cid}",
+            )
+            bus_core.update_supervised_child(
+                conn,
+                child_cid,
+                notified=1,
+                resolution=f"alerted_parent:{trigger_reason}",
+            )
+            alerted += 1
+            log(f"Alerted parent {parent_cid} for supervised child {child_cid} ({trigger_reason})")
+        except Exception as exc:
+            log(f"Supervision check failed for child {child_cid}: {exc}")
+    return alerted
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
@@ -324,6 +489,7 @@ def main() -> None:
 
     last_sync = 0.0
     last_beat = 0.0
+    last_supervise = 0.0
     conn = None
     try:
         while RUNNING:
@@ -336,6 +502,9 @@ def main() -> None:
                     last_sync = now_mono
                 if not agentapi_bin:
                     agentapi_bin = find_agentapi()
+                if now_mono - last_supervise >= SUPERVISE_INTERVAL_SECONDS:
+                    process_supervised_children(conn)
+                    last_supervise = now_mono
                 pushed, failed, err = process_queued_messages(conn, agentapi_bin)
                 process_queued_commands(conn, agentapi_bin)
                 if pushed > 0 or failed > 0 or err or (now_mono - last_beat >= HEARTBEAT_INTERVAL_SECONDS):

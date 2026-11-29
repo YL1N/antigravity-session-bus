@@ -15,13 +15,17 @@ PLUGIN_ROOT = REPO_ROOT / "plugin"
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 sys.path.insert(0, str(PLUGIN_ROOT / "server"))
 sys.path.insert(0, str(PLUGIN_ROOT / "hooks"))
+sys.path.insert(0, str(PLUGIN_ROOT / "sidecars" / "router"))
 
 import bus_core  # noqa: E402
 import bus_mcp  # noqa: E402
+import router as bus_router  # noqa: E402
 import session_hook  # noqa: E402
 
 CID_A = "11111111-1111-4111-8111-111111111111"
 CID_B = "22222222-2222-4222-8222-222222222222"
+CID_C = "33333333-3333-4333-8333-333333333333"
+CID_D = "44444444-4444-4444-8444-444444444444"
 
 
 class SessionBusTests(unittest.TestCase):
@@ -311,6 +315,194 @@ class SessionBusTests(unittest.TestCase):
             self.assertTrue(res["quota_exhausted"])
             self.assertTrue(res["fallback_recommended"])
             self.assertIn("quota", res["error"].lower())
+
+    def test_midrun_incomplete_stop_and_expanded_quota_regex(self) -> None:
+        import json
+        from unittest.mock import patch
+
+        for phrase in (
+            "You've hit your limit for Claude Opus 5.5",
+            "Usage limit reached. Please try again later.",
+            "Weekly limit exceeded for this account",
+            "Limit reached on model endpoint",
+            "RESOURCE_EXHAUSTED: 429",
+        ):
+            self.assertTrue(bus_core.is_quota_or_capacity_error(phrase), f"Missed quota phrase: {phrase}")
+
+        brain_dir = Path(self._tmp.name) / "brain"
+        tpath = brain_dir / CID_C / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        # Earlier clean assistant reply exists, then mid-run stops on GENERIC tool result without ERROR_MESSAGE.
+        steps = [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "<USER_REQUEST>Polish intro and method</USER_REQUEST>", "created_at": "2026-11-30T00:00:00Z"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "model": "claude-opus-5-5-high", "content": "Finished intro, moving to method.", "created_at": "2026-11-30T00:00:05Z"},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "model": "claude-opus-5-5-high", "content": "Reading method.tex", "tool_calls": [{"name": "read_file"}], "created_at": "2026-11-30T00:00:08Z"},
+            {"step_index": 3, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "Created At: 2026-11-30T00:00:08Z\nOK", "created_at": "2026-11-30T00:00:09Z"},
+        ]
+        tpath.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+
+        with patch.object(bus_core, "BRAIN_DIR", brain_dir), patch.object(
+            bus_core, "call_conversation_service_detailed", return_value=({"state": {"runState": "RUN_STATE_IDLE"}}, None)
+        ):
+            res = bus_mcp.handle_tool("get_session", {"target": CID_C, "tail_messages": 5})
+            self.assertTrue(res["has_assistant_reply"])
+            self.assertFalse(res["trailing_error"])
+            self.assertFalse(res["quota_exhausted"])
+            self.assertTrue(res["incomplete_stop"])
+            self.assertTrue(res["fallback_recommended"])
+            self.assertEqual(res["last_meaningful_step_type"], "GENERIC")
+
+        # While still RUN_STATE_RUNNING, incomplete_stop must be False.
+        with patch.object(bus_core, "BRAIN_DIR", brain_dir), patch.object(
+            bus_core, "call_conversation_service_detailed", return_value=({"state": {"runState": "RUN_STATE_RUNNING"}}, None)
+        ):
+            res_running = bus_mcp.handle_tool("get_session", {"target": CID_C, "tail_messages": 5})
+            self.assertFalse(res_running["incomplete_stop"])
+            self.assertFalse(res_running["fallback_recommended"])
+
+        # Stopping on PLANNER_RESPONSE with tool_calls while IDLE is also incomplete_stop=True.
+        tpath.write_text("\n".join(json.dumps(s) for s in steps[:3]) + "\n", encoding="utf-8")
+        with patch.object(bus_core, "BRAIN_DIR", brain_dir), patch.object(
+            bus_core, "call_conversation_service_detailed", return_value=({"state": {"runState": "RUN_STATE_IDLE"}}, None)
+        ):
+            res_tc = bus_mcp.handle_tool("get_session", {"target": CID_C, "tail_messages": 5})
+            self.assertTrue(res_tc["incomplete_stop"])
+            self.assertTrue(res_tc["fallback_recommended"])
+
+        # Ending on clean text-only PLANNER_RESPONSE (+ optional CHECKPOINT) while IDLE is incomplete_stop=False.
+        steps_done = steps + [
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "model": "claude-opus-5-5-high", "content": "All edits complete.", "created_at": "2026-11-30T00:00:20Z"},
+            {"step_index": 5, "type": "CHECKPOINT", "source": "SYSTEM", "status": "DONE", "content": "compact", "created_at": "2026-11-30T00:00:21Z"},
+        ]
+        tpath.write_text("\n".join(json.dumps(s) for s in steps_done) + "\n", encoding="utf-8")
+        with patch.object(bus_core, "BRAIN_DIR", brain_dir), patch.object(
+            bus_core, "call_conversation_service_detailed", return_value=({"state": {"runState": "RUN_STATE_IDLE"}}, None)
+        ):
+            res_done = bus_mcp.handle_tool("get_session", {"target": CID_C, "tail_messages": 5})
+            self.assertFalse(res_done["incomplete_stop"])
+            self.assertFalse(res_done["fallback_recommended"])
+
+    def test_supervised_child_fast_router_callbacks_and_suppression(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        import json
+        from unittest.mock import patch
+
+        brain_dir = Path(self._tmp.name) / "brain"
+
+        # 1) start_session registers supervision when parent_conversation_id is passed.
+        with patch.object(
+            bus_core,
+            "call_conversation_service_detailed",
+            return_value=({"conversation": {"id": CID_B, "title": "Opus Worker"}}, None),
+        ):
+            started = bus_mcp.handle_tool(
+                "start_session",
+                {
+                    "project_id": "proj-1",
+                    "title": "Opus Worker",
+                    "model": "opus-5.5",
+                    "prompt": "Polish method section",
+                    "parent_conversation_id": CID_A,
+                    "notify_parent_on_stop": True,
+                    "supervise_ttl_minutes": 60,
+                },
+            )
+            self.assertTrue(started["created"])
+            self.assertTrue(started["supervised"])
+            self.assertEqual(started["parent_conversation_id"], CID_A)
+
+        # Mid-run silent incomplete stop: requires >= 10s sustained idle before alerting parent once.
+        tpath_b = brain_dir / CID_B / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath_b.parent.mkdir(parents=True, exist_ok=True)
+        tpath_b.write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "model": "claude-opus-5-5-high", "content": "Part 1 done."}),
+                    json.dumps({"step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": "Created At: now\nOK"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        t0 = datetime.now(timezone.utc)
+        conn = bus_core.connect_db()
+        try:
+            with patch.object(bus_core, "BRAIN_DIR", brain_dir), patch.object(
+                bus_core,
+                "call_conversation_service_detailed",
+                return_value=({"state": {"runState": "RUN_STATE_IDLE"}, "annotations": {"title": "Opus Worker"}}, None),
+            ):
+                # First observation records idle_since, no alert yet.
+                self.assertEqual(bus_router.process_supervised_children(conn, idle_grace_seconds=10.0, now_dt=t0), 0)
+                # 5s later: still in grace window.
+                self.assertEqual(
+                    bus_router.process_supervised_children(conn, idle_grace_seconds=10.0, now_dt=t0 + timedelta(seconds=5)),
+                    0,
+                )
+                # 11s later: triggers ONE high-priority alert to CID_A.
+                self.assertEqual(
+                    bus_router.process_supervised_children(conn, idle_grace_seconds=10.0, now_dt=t0 + timedelta(seconds=11)),
+                    1,
+                )
+                # Subsequent pass must NOT duplicate alert.
+                self.assertEqual(
+                    bus_router.process_supervised_children(conn, idle_grace_seconds=10.0, now_dt=t0 + timedelta(seconds=20)),
+                    0,
+                )
+
+            inbox_a = bus_mcp.handle_tool("check_inbox", {"conversation_id": CID_A})
+            self.assertEqual(inbox_a["count"], 1)
+            alert_msg = inbox_a["messages"][0]
+            self.assertEqual(alert_msg["priority"], "high")
+            self.assertEqual(alert_msg["expect_reply"], 0)
+            self.assertIn("incomplete_stop: True", alert_msg["body"])
+            self.assertIn(CID_B, alert_msg["body"])
+
+            # 2) Immediate alert on quota_exhausted without waiting 10s.
+            bus_core.register_supervised_child(conn, CID_C, CID_A, model="claude-opus-5-5-high", title="Opus Quota")
+            tpath_c = brain_dir / CID_C / ".system_generated" / "logs" / "transcript.jsonl"
+            tpath_c.parent.mkdir(parents=True, exist_ok=True)
+            tpath_c.write_text(
+                json.dumps({"step_index": 0, "type": "ERROR_MESSAGE", "source": "SYSTEM", "status": "DONE", "error": "You've hit your limit. Try again later."})
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.object(bus_core, "BRAIN_DIR", brain_dir), patch.object(
+                bus_core,
+                "call_conversation_service_detailed",
+                return_value=({"state": {"runState": "RUN_STATE_IDLE"}}, None),
+            ):
+                self.assertEqual(bus_router.process_supervised_children(conn, idle_grace_seconds=10.0, now_dt=t0), 1)
+
+            inbox_a2 = bus_mcp.handle_tool("check_inbox", {"conversation_id": CID_A})
+            self.assertEqual(inbox_a2["count"], 2)
+            self.assertIn("quota_exhausted: True", inbox_a2["messages"][1]["body"])
+
+            # 3) Normal completion: if child already messaged parent, close silently with zero alert.
+            bus_core.register_supervised_child(conn, CID_D, CID_A, model="claude-opus-5-5-high", title="Opus Good")
+            bus_mcp.handle_tool(
+                "send_session_message",
+                {"from_conversation_id": CID_D, "to": CID_A, "message": "Draft finished and saved."},
+            )
+            with patch.object(bus_core, "BRAIN_DIR", brain_dir), patch.object(
+                bus_core,
+                "call_conversation_service_detailed",
+                return_value=({"state": {"runState": "RUN_STATE_IDLE"}}, None),
+            ):
+                self.assertEqual(bus_router.process_supervised_children(conn, idle_grace_seconds=10.0, now_dt=t0), 0)
+            row_d = conn.execute("SELECT notified, resolution FROM supervised_children WHERE child_conversation_id = ?", (CID_D,)).fetchone()
+            self.assertEqual(row_d["notified"], 1)
+            self.assertEqual(row_d["resolution"], "child_reported")
+
+            # 4) TTL expiry auto-cleans rows.
+            cleaned = bus_core.cleanup_expired_supervised_children(
+                conn, now_iso=(t0 + timedelta(minutes=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            )
+            self.assertGreaterEqual(cleaned, 3)
+            remaining = conn.execute("SELECT COUNT(*) FROM supervised_children").fetchone()[0]
+            self.assertEqual(remaining, 0)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
