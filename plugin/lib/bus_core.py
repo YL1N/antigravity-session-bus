@@ -446,6 +446,41 @@ def detect_secret(text: str) -> str | None:
     return None
 
 
+MODEL_ALIASES: dict[str, str] = {
+    "opus": "claude-opus-5-5-high",
+    "opus-5.5": "claude-opus-5-5-high",
+    "opus-5-5": "claude-opus-5-5-high",
+    "claude-opus-5.5": "claude-opus-5-5-high",
+    "claude-opus-5-5": "claude-opus-5-5-high",
+    "opus-5.5-high": "claude-opus-5-5-high",
+    "claude-opus-5.5-high": "claude-opus-5-5-high",
+    "opus-5.5-medium": "claude-opus-5-5-medium",
+    "opus-5-5-medium": "claude-opus-5-5-medium",
+    "claude-opus-5.5-medium": "claude-opus-5-5-medium",
+    "opus-5.5-low": "claude-opus-5-5-low",
+    "opus-5-5-low": "claude-opus-5-5-low",
+    "claude-opus-5.5-low": "claude-opus-5-5-low",
+    "sonnet": "claude-sonnet-5-5-high",
+    "sonnet-5.5": "claude-sonnet-5-5-high",
+    "sonnet-5-5": "claude-sonnet-5-5-high",
+    "claude-sonnet-5.5": "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5": "claude-sonnet-5-5-high",
+    "sonnet-5.5-high": "claude-sonnet-5-5-high",
+    "claude-sonnet-5.5-high": "claude-sonnet-5-5-high",
+    "sonnet-5.5-medium": "claude-sonnet-5-5-medium",
+    "claude-sonnet-5.5-medium": "claude-sonnet-5-5-medium",
+    "sonnet-5.5-low": "claude-sonnet-5-5-low",
+    "claude-sonnet-5.5-low": "claude-sonnet-5-5-low",
+}
+
+
+def resolve_model_alias(model: str | None, default: str = "flash") -> str:
+    raw = (model or "").strip()
+    if not raw:
+        return default
+    return MODEL_ALIASES.get(raw.lower(), raw)
+
+
 def ls_api_available() -> bool:
     return bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"))
 

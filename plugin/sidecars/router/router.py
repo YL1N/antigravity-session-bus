@@ -263,7 +263,7 @@ def process_queued_commands(conn, agentapi_bin: str) -> None:
             # Prefer ConversationService if available in Sidecar env so projectId/title/model are respected.
             cs_body = {
                 "title": payload.get("title", ""),
-                "model": payload.get("model", "flash"),
+                "model": bus_core.resolve_model_alias(payload.get("model", "flash")),
                 "tags": payload.get("tags", []),
                 "prompt": [{"text": payload["prompt"]}],
             }

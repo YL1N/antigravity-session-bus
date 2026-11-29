@@ -242,6 +242,16 @@ class SessionBusTests(unittest.TestCase):
             t.join(timeout=3.0)
             self.assertTrue(released.is_set())
 
+    def test_model_alias_resolution(self) -> None:
+        self.assertEqual(bus_core.resolve_model_alias("opus-5.5"), "claude-opus-5-5-high")
+        self.assertEqual(bus_core.resolve_model_alias("claude-opus-5.5"), "claude-opus-5-5-high")
+        self.assertEqual(bus_core.resolve_model_alias("opus-5.5-medium"), "claude-opus-5-5-medium")
+        self.assertEqual(bus_core.resolve_model_alias("opus-5.5-low"), "claude-opus-5-5-low")
+        self.assertEqual(bus_core.resolve_model_alias("sonnet-5.5"), "claude-sonnet-5-5-high")
+        self.assertEqual(bus_core.resolve_model_alias("claude-opus-5-5-high"), "claude-opus-5-5-high")
+        self.assertEqual(bus_core.resolve_model_alias("flash"), "flash")
+        self.assertEqual(bus_core.resolve_model_alias(""), "flash")
+
 
 if __name__ == "__main__":
     unittest.main()

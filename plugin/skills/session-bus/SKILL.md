@@ -41,6 +41,12 @@ send_session_message(
    - Call `wait_for_reply(msg_id="<msg_id>", timeout_seconds=18)` for a fast reply.
    - If the peer takes longer, end your turn — when the peer calls `reply_message`, the Sidecar will automatically wake this conversation directly with the answer.
 
-## 3. Troubleshoot
+## 3. Spawn a Clean Session on a Specific Model (`start_session`)
+
+Use `start_session(project_id=..., title=..., model=..., prompt=...)` to launch a brand-new, zero-history conversation in any project (runs as the default agent at standard quota billing):
+
+- Accepts built-in tiers (`flash`, `pro`), exact Antigravity model IDs (e.g. `claude-opus-5-5-high`, `claude-opus-5-5-medium`, `claude-opus-5-5-low`, `claude-sonnet-5-5-high`, `gemini-4-neon-high`), or convenient shorthand aliases (`opus-5.5` / `claude-opus-5.5` → `claude-opus-5-5-high`, `opus-5.5-medium`, `opus-5.5-low`, `sonnet-5.5`).
+
+## 4. Troubleshoot
 
 Call `bus_status()` to inspect Sidecar router health, `auto_listen_mode` (default `fallback`), aliases, and recent delivery statuses.

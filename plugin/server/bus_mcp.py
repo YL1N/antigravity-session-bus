@@ -210,7 +210,17 @@ TOOLS = [
                 "title": {"type": "string", "default": ""},
                 "prompt": {"type": "string", "minLength": 1},
                 "tags": {"type": "array", "items": {"type": "string"}, "default": []},
-                "model": {"type": "string", "default": "flash"},
+                "model": {
+                    "type": "string",
+                    "default": "flash",
+                    "description": (
+                        "Model tier ('flash', 'pro'), exact Antigravity model ID "
+                        "(e.g. 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low', "
+                        "'claude-sonnet-5-5-high', 'gemini-4-neon-high'), or shorthand alias "
+                        "('opus-5.5' / 'claude-opus-5.5' -> 'claude-opus-5-5-high', "
+                        "'opus-5.5-medium', 'opus-5.5-low', 'sonnet-5.5')."
+                    ),
+                },
             },
             "required": ["prompt"],
         },
@@ -232,7 +242,17 @@ TOOLS = [
                 "target": {"type": "string", "description": "Target conversation_id, alias, or unambiguous title."},
                 "question": {"type": "string", "minLength": 1},
                 "subject": {"type": "string", "default": ""},
-                "model": {"type": "string", "default": "flash"},
+                "model": {
+                    "type": "string",
+                    "default": "flash",
+                    "description": (
+                        "Model tier ('flash', 'pro'), exact Antigravity model ID "
+                        "(e.g. 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low', "
+                        "'claude-sonnet-5-5-high', 'gemini-4-neon-high'), or shorthand alias "
+                        "('opus-5.5' / 'claude-opus-5.5' -> 'claude-opus-5-5-high', "
+                        "'opus-5.5-medium', 'opus-5.5-low', 'sonnet-5.5')."
+                    ),
+                },
                 "force_spawn_helper": {
                     "type": "boolean",
                     "default": False,
@@ -443,9 +463,10 @@ def handle_tool(name: str, args: dict) -> dict:
             secret_hit = bus_core.detect_secret(args["prompt"])
             if secret_hit:
                 raise ValueError(f"Blocked: prompt appears to contain credential ({secret_hit}).")
+            resolved_model = bus_core.resolve_model_alias(args.get("model", "flash"))
             payload = {
                 "title": args.get("title", ""),
-                "model": args.get("model", "flash"),
+                "model": resolved_model,
                 "tags": args.get("tags", []),
                 "prompt": [{"text": args["prompt"]}],
             }
@@ -454,15 +475,22 @@ def handle_tool(name: str, args: dict) -> dict:
             resp = bus_core.call_conversation_service("CreateConversation", payload, timeout=8.0)
             if resp and "conversation" in resp:
                 bus_core.sync_live_conversations(conn)
-                return {"created": True, "via": "conversation_service", "conversation": resp["conversation"]}
+                return {
+                    "created": True,
+                    "via": "conversation_service",
+                    "resolved_model": resolved_model,
+                    "conversation": resp["conversation"],
+                }
             cmd_id = "cmd_" + uuid.uuid4().hex[:12]
             now = bus_core.utc_now_iso()
+            queued_args = dict(args)
+            queued_args["model"] = resolved_model
             conn.execute(
                 """
                 INSERT INTO commands (cmd_id, cmd_type, payload_json, status, created_at, updated_at)
                 VALUES (?, 'new_conversation', ?, 'queued', ?, ?)
                 """,
-                (cmd_id, json.dumps(args, ensure_ascii=False), now, now),
+                (cmd_id, json.dumps(queued_args, ensure_ascii=False), now, now),
             )
             conn.commit()
             return {
@@ -529,9 +557,10 @@ def handle_tool(name: str, args: dict) -> dict:
                 f"message='<your answer>', expect_reply=False)`.\n"
                 f"4. Never include API keys, tokens, or secrets in your reply."
             )
+            resolved_helper_model = bus_core.resolve_model_alias(args.get("model", "flash"))
             cs_body = {
                 "title": f"[Bus Helper] Re: {to_title[:36]}",
-                "model": args.get("model", "flash"),
+                "model": resolved_helper_model,
                 "tags": ["session-bus-helper"],
                 "prompt": [{"text": helper_prompt}],
             }
