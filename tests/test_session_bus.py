@@ -624,6 +624,89 @@ class SessionBusTests(unittest.TestCase):
         self.assertFalse(res["push_ready"])
         self.assertIn("PreInvocation hook", res.get("delivery_warning", ""))
 
+    def test_fallback_auto_arm_scoped_to_hubs_and_active_waiters_with_is_daemon(self) -> None:
+        # In default fallback mode when router push is unavailable:
+        # 1) Ordinary idle project session CID_D must NOT be asked to arm wait_inbox.py.
+        idle_res = session_hook.handle(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": CID_D,
+                "invocationNum": 0,
+                "cwd": "/tmp/ordinary",
+                "lastUserInput": "work on ordinary task",
+            }
+        )
+        self.assertEqual(idle_res, {})
+
+        # 2) Registered hub (CID_B) IS prompted at turn start with IsDaemon: true.
+        bus_mcp.handle_tool("register_alias", {"alias": "docs", "conversation_id": CID_B, "description": "Hub"})
+        hub_res = session_hook.handle(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": CID_B,
+                "invocationNum": 0,
+                "cwd": "/tmp/hub",
+                "lastUserInput": "standby",
+            }
+        )
+        hub_text = hub_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[SESSION-BUS AUTO-START]", hub_text)
+        self.assertIn("IsDaemon: true", hub_text)
+        self.assertNotIn("IsDaemon: false", hub_text)
+
+        # 3) Ordinary session CID_A sending expect_reply=True IS prompted mid-turn (invocationNum=3)
+        #    with IsDaemon: true; once answered, it stops being prompted while idle.
+        sent = bus_mcp.handle_tool(
+            "send_session_message",
+            {
+                "from_conversation_id": CID_A,
+                "to": CID_B,
+                "message": "Need quick answer",
+                "expect_reply": True,
+            },
+        )
+        waiter_res = session_hook.handle(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": CID_A,
+                "invocationNum": 3,
+                "cwd": "/tmp/caller",
+                "lastUserInput": "ask docs",
+            }
+        )
+        waiter_text = waiter_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[SESSION-BUS AUTO-START]", waiter_text)
+        self.assertIn("IsDaemon: true", waiter_text)
+
+        bus_mcp.handle_tool(
+            "reply_message",
+            {
+                "in_reply_to": sent["msg_id"],
+                "from_conversation_id": CID_B,
+                "message": "Here is your answer",
+                "expect_reply": False,
+            },
+        )
+        conn = bus_core.connect_db()
+        try:
+            self.assertFalse(bus_core.has_active_wait_need(conn, CID_A))
+            # 4) Ordinary session CID_C supervising an active child IS prompted mid-turn.
+            bus_core.register_supervised_child(conn, CID_D, CID_C, model="claude-opus-5-5-high", title="Child")
+            self.assertTrue(bus_core.has_active_wait_need(conn, CID_C))
+        finally:
+            conn.close()
+
+        sup_res = session_hook.handle(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": CID_C,
+                "invocationNum": 2,
+                "cwd": "/tmp/parent",
+                "lastUserInput": "spawn child",
+            }
+        )
+        self.assertIn("IsDaemon: true", sup_res["injectSteps"][0]["systemMessage"]["systemMessage"])
+
 
 if __name__ == "__main__":
     unittest.main()

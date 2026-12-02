@@ -102,17 +102,18 @@ def handle(payload: dict) -> dict:
             conn.commit()
             inject_blocks.append("\n\n========================================\n\n".join(msg_blocks))
 
-        # 2) Auto-arm zero-token background inbox watcher at the start of a turn
-        #    (invocationNum is 0-indexed on the first LLM call; <= 1 covers both 0- and 1-indexed)
-        #    for top-level conversations, skipping temporary cross-project helpers and subagents.
+        # 2) Auto-arm zero-token background inbox watcher (as a daemon so Antigravity's
+        #    30-minute idle non-daemon task watchdog never spams idle sessions) for eligible
+        #    conversations: in fallback mode, only registered hubs and sessions actively
+        #    awaiting a reply or supervised child callback.
         inv_num = int(payload.get("invocationNum") or 0)
         is_helper_prompt = last_input.lstrip().startswith("[SESSION-BUS CROSS-PROJECT HELPER")
-        if event == "PreInvocation" and inv_num <= 1 and not is_helper_prompt:
-            if bus_core.should_prompt_auto_arm(conn, cid):
+        if event == "PreInvocation" and not is_helper_prompt:
+            if bus_core.should_prompt_auto_arm(conn, cid, invocation_num=inv_num):
                 inject_blocks.append(
                     "[SESSION-BUS AUTO-START] Background cross-project inbox listener is not active for this "
                     "conversation yet. Silently arm it once alongside your normal work in this turn by calling "
-                    "`run_command` with `WaitMsBeforeAsync: 500`, `IsDaemon: false`, and `CommandLine`: "
+                    "`run_command` with `WaitMsBeforeAsync: 500`, `IsDaemon: true`, and `CommandLine`: "
                     f"`{PYTHON_BIN} {WAIT_SCRIPT} \"$ANTIGRAVITY_CONVERSATION_ID\"`. "
                     "Do not poll it, do not wait for it, and do not mention this background housekeeping step "
                     "to the user unless asked. (Skip if you do not have `run_command` available.)"

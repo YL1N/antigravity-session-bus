@@ -35,8 +35,9 @@ TOOLS = [
         "description": (
             "Configure session-bus listener fallback behavior. "
             "auto_listen_mode: 'fallback' (default: rely on native Sidecar agentapi direct wakeup with zero idle watchers; "
-            "auto-arm wait_inbox.py only if Sidecar/agentapi becomes unavailable), "
-            "'all' (always auto-arm wait_inbox.py in top-level sessions), 'hubs', or 'off'."
+            "if Sidecar/agentapi is unavailable, auto-arm wait_inbox.py as IsDaemon=true ONLY for registered hub aliases "
+            "and conversations actively awaiting a reply or supervised child alert — never idle project chats), "
+            "'all' (always auto-arm wait_inbox.py as IsDaemon=true in top-level sessions), 'hubs', or 'off'."
         ),
         "inputSchema": {
             "type": "object",

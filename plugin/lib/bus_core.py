@@ -300,7 +300,59 @@ def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
     run_with_db_retry(conn, _op)
 
 
-def should_prompt_auto_arm(conn: sqlite3.Connection, conversation_id: str, cooldown_seconds: float = 45.0) -> bool:
+def is_registered_hub(conn: sqlite3.Connection, conversation_id: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM aliases WHERE conversation_id = ? LIMIT 1", (conversation_id,)
+    ).fetchone()
+    return row is not None
+
+
+def has_active_wait_need(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    pending_reply_window_minutes: int = 60,
+) -> bool:
+    """Return True if this conversation is actively awaiting a cross-project reply or supervised child alert."""
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff_iso = (now_dt - timedelta(minutes=max(1, pending_reply_window_minutes))).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    sup = conn.execute(
+        """
+        SELECT 1 FROM supervised_children
+        WHERE parent_conversation_id = ?
+          AND notified = 0
+          AND expires_at > ?
+        LIMIT 1
+        """,
+        (conversation_id, now_iso),
+    ).fetchone()
+    if sup is not None:
+        return True
+
+    pending_reply = conn.execute(
+        """
+        SELECT 1 FROM messages m
+        WHERE m.from_conversation_id = ?
+          AND m.expect_reply = 1
+          AND m.created_at >= ?
+          AND NOT EXISTS (
+              SELECT 1 FROM messages r WHERE r.in_reply_to = m.msg_id
+          )
+        LIMIT 1
+        """,
+        (conversation_id, cutoff_iso),
+    ).fetchone()
+    return pending_reply is not None
+
+
+def should_prompt_auto_arm(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    cooldown_seconds: float = 45.0,
+    invocation_num: int = 0,
+) -> bool:
     """Return True if this conversation should receive an auto-arm system instruction."""
     mode = get_setting(conn, "auto_listen_mode", "fallback")
     if mode == "off":
@@ -328,11 +380,22 @@ def should_prompt_auto_arm(conn: sqlite3.Connection, conversation_id: str, coold
         if "session-bus-helper" in tags or "session-bus-test" in tags:
             return False
 
+    is_hub = is_registered_hub(conn, conversation_id)
+    active_waiter = has_active_wait_need(conn, conversation_id)
+
     if mode == "hubs":
-        alias_row = conn.execute(
-            "SELECT 1 FROM aliases WHERE conversation_id = ? LIMIT 1", (conversation_id,)
-        ).fetchone()
-        if not alias_row:
+        if not is_hub or invocation_num > 1:
+            return False
+    elif mode == "fallback":
+        # When native agentapi push is unavailable, avoid arming persistent watchers on idle
+        # ordinary project chats (which triggers 30-minute idle notices and burns quota).
+        # Auto-arm only registered maintenance hubs (at turn start) or sessions actively awaiting
+        # a cross-project reply / supervised child alert (including mid-turn right after sending).
+        if not active_waiter and not (is_hub and invocation_num <= 1):
+            return False
+    else:
+        # mode == 'all'
+        if invocation_num > 1 and not active_waiter:
             return False
 
     now_ts = time.time()
