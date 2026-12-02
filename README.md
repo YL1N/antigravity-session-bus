@@ -19,15 +19,18 @@ In Google Antigravity, each workspace/project runs its own isolated conversation
 - **Discover all conversations across workspaces** (`list_sessions`) and inspect recent messages read-only without spending a turn on the peer (`get_session`).
 - **Direct wakeup of dormant cross-project conversations** via the auto-started `Session Bus Router` Sidecar calling Antigravity's native `agentapi send-message` (~1–2s delivery, even for conversations created before an app restart).
 - **Persistent role aliases** (`register_alias`) so any project can address a dedicated hub by name (e.g. `to="docs"`, `to="ops"`, `to="plugins"`) instead of fragile UUIDs.
-- **Multi-tier automatic fallback**:
-  1. **Primary (`auto_listen_mode="fallback"`)**: Sidecar `agentapi send-message` wakes the exact target conversation directly with zero idle listeners.
-  2. **Fallback Watcher (`bin/wait_inbox.py`)**: Zero-token reactive background watcher with parent-anchor liveness checks (`ppid` tracking + `SIGHUP` + duplicate superseding) so orphaned watchers never survive restarts or steal messages.
+- **Multi-tier automatic fallback & zero idle spam (`v0.2.7`)**:
+  1. **Primary (`auto_listen_mode="fallback"`)**: Sidecar `agentapi send-message` wakes the exact target conversation directly with zero idle listeners (`ANTIGRAVITY_AGENTAPI_EXE` aligned, with upfront `push_ready` / `delivery_warning` reporting if `agentapi` is unavailable).
+  2. **Scoped Daemon Watcher (`bin/wait_inbox.py`)**: If `agentapi` degrades, automatically arms `wait_inbox.py` as `IsDaemon: true` (preventing 30-minute idle non-daemon wakeup spam) **only** for registered hub aliases and conversations actively awaiting a reply or supervised child alert — with parent-anchor liveness checks (`ppid` tracking + `SIGHUP` + duplicate superseding).
   3. **Project Helper (`ask_project_session`)**: If Sidecar push is unavailable, spawns a lightweight read-only helper inside the target `projectId` to read the peer transcript and reply back.
   4. **Hook Fallback (`PreInvocation`)**: Guarantees unread messages are injected on the target's next turn.
+- **Supervised child sessions & health diagnostics (`v0.2.4–v0.2.5`)**:
+  - `start_session` supports exact model IDs / shorthand tiers plus optional `parent_conversation_id` supervision so the Router pushes a fast one-time alert to the parent if a child hits a quota/API error, stops mid-run (`incomplete_stop`), or freezes in pseudo-`RUN_STATE_RUNNING` (`stalled_running`) without reporting back.
+  - `get_session` surfaces transcript health flags (`incomplete_stop`, `stalled_running`, `trailing_error`, `quota_exhausted`, `fallback_recommended`) without burning a turn on the peer.
 - **Built-in guardrails**:
   - **Secret redaction blocker**: Automatically blocks messages containing API keys (`sk-...`, `AIza...`, `ghp_...`, `xox...`), private key blocks, bearer tokens, or explicit credential assignments.
-  - **Anti-loop protection**: Hop counter (`hop_count <= max_hops`), 10-second duplicate suppression, idempotency keys, and per-pair rate limits (12 msgs/min).
-  - **Zero third-party dependencies**: Pure Python 3.10+ standard library + local WAL-mode SQLite (`~/.gemini/antigravity/session-bus/bus.sqlite`, `0600` permissions).
+  - **Anti-loop & SQLite contention hardening**: Hop counter (`hop_count <= max_hops`), 10-second duplicate suppression, idempotency keys, per-pair rate limits (12 msgs/min), and WAL-mode SQLite with `busy_timeout` + exponential retry backoff (`~/.gemini/antigravity/session-bus/bus.sqlite`, `0600` permissions).
+  - **Zero third-party dependencies**: Pure Python 3.10+ standard library.
 
 ---
 
@@ -89,7 +92,7 @@ Then restart Antigravity once (so the `Session Bus Router` Sidecar starts) and r
 | `bus_status` | Inspect Sidecar router health, `auto_listen_mode`, aliases, active watchers, and recent deliveries |
 | `configure_bus` | Switch `auto_listen_mode` between `"fallback"` (default), `"all"`, `"hubs"`, or `"off"` |
 | `list_sessions` | Discover conversations across all workspaces by query, project ID, or alias |
-| `get_session` | Read metadata and recent transcript turns of any conversation (0 turns spent on target) |
+| `get_session` | Read metadata, live health flags (`incomplete_stop`, `stalled_running`, `quota_exhausted`), and recent transcript turns (0 turns spent on target) |
 | `register_alias` | Bind a memorable role alias (e.g. `docs`, `ops`, `plugins`) to a conversation UUID |
 | `send_session_message` | Send a one-way notification or question to another conversation |
 | `ask_project_session` | Ask another project's conversation a question and guarantee an active reply |
@@ -97,7 +100,7 @@ Then restart Antigravity once (so the `Session Bus Router` Sidecar starts) and r
 | `check_inbox` | Read unread (or historical) messages addressed to a conversation |
 | `ack_message` | Mark a received message as handled |
 | `wait_for_reply` | Synchronously wait up to 20s for a quick reply (or end turn for async wakeup) |
-| `start_session` | Create a new conversation in a target project via ConversationService / Sidecar |
+| `start_session` | Create a new conversation in a target project with optional `model` and `parent_conversation_id` fast stop/error supervision |
 
 ---
 
@@ -108,6 +111,12 @@ python3 -m unittest discover -s tests -v
 ```
 
 ---
+
+## Related Antigravity Plugins
+
+- [`antigravity-inline-fork`](https://github.com/YL1N/antigravity-inline-fork) — Claude-Desktop-style inline Fork buttons in sidebar menu and every message bar
+- [`antigravity-large-file-drop`](https://github.com/YL1N/antigravity-large-file-drop) — Claude-Code-style local file path reference cards for >10 MB files, folders, and Office/data binaries
+- [`antigravity-effort-pill`](https://github.com/YL1N/antigravity-effort-pill) — Standalone native-styled Thinking Effort quick-switcher pill beside the Model Selector
 
 ## License
 
