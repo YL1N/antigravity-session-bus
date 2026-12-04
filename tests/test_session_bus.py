@@ -624,7 +624,7 @@ class SessionBusTests(unittest.TestCase):
         self.assertFalse(res["push_ready"])
         self.assertIn("PreInvocation hook", res.get("delivery_warning", ""))
 
-    def test_fallback_auto_arm_scoped_to_hubs_and_active_waiters_with_is_daemon(self) -> None:
+    def test_fallback_auto_arm_scoped_to_active_waiters_and_hubs_mode_opt_in(self) -> None:
         # In default fallback mode when router push is unavailable:
         # 1) Ordinary idle project session CID_D must NOT be asked to arm wait_inbox.py.
         idle_res = session_hook.handle(
@@ -638,8 +638,21 @@ class SessionBusTests(unittest.TestCase):
         )
         self.assertEqual(idle_res, {})
 
-        # 2) Registered hub (CID_B) IS prompted at turn start with IsDaemon: true.
+        # 2) Registered idle hub (CID_B) must ALSO stay silent in fallback mode (zero restart storms);
+        #    explicit `hubs` mode opts back into persistent hub listeners with IsDaemon: true.
         bus_mcp.handle_tool("register_alias", {"alias": "docs", "conversation_id": CID_B, "description": "Hub"})
+        hub_fallback_res = session_hook.handle(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": CID_B,
+                "invocationNum": 0,
+                "cwd": "/tmp/hub",
+                "lastUserInput": "standby",
+            }
+        )
+        self.assertEqual(hub_fallback_res, {})
+
+        bus_mcp.handle_tool("configure_bus", {"auto_listen_mode": "hubs"})
         hub_res = session_hook.handle(
             {
                 "hookEventName": "PreInvocation",
@@ -653,6 +666,7 @@ class SessionBusTests(unittest.TestCase):
         self.assertIn("[SESSION-BUS AUTO-START]", hub_text)
         self.assertIn("IsDaemon: true", hub_text)
         self.assertNotIn("IsDaemon: false", hub_text)
+        bus_mcp.handle_tool("configure_bus", {"auto_listen_mode": "fallback"})
 
         # 3) Ordinary session CID_A sending expect_reply=True IS prompted mid-turn (invocationNum=3)
         #    with IsDaemon: true; once answered, it stops being prompted while idle.

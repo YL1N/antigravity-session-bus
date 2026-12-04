@@ -384,14 +384,15 @@ def should_prompt_auto_arm(
     active_waiter = has_active_wait_need(conn, conversation_id)
 
     if mode == "hubs":
-        if not is_hub or invocation_num > 1:
+        if not active_waiter and not (is_hub and invocation_num <= 1):
             return False
     elif mode == "fallback":
-        # When native agentapi push is unavailable, avoid arming persistent watchers on idle
-        # ordinary project chats (which triggers 30-minute idle notices and burns quota).
-        # Auto-arm only registered maintenance hubs (at turn start) or sessions actively awaiting
-        # a cross-project reply / supervised child alert (including mid-turn right after sending).
-        if not active_waiter and not (is_hub and invocation_num <= 1):
+        # When native agentapi push is unavailable, avoid arming persistent watchers on ANY
+        # idle conversation (including maintenance hubs), because Antigravity wakes every
+        # conversation that had an active background task on server restart / account switch.
+        # Auto-arm ONLY ephemeral sessions actively awaiting a cross-project reply or
+        # supervised child callback.
+        if not active_waiter:
             return False
     else:
         # mode == 'all'
