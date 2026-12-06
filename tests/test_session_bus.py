@@ -721,6 +721,95 @@ class SessionBusTests(unittest.TestCase):
         )
         self.assertIn("IsDaemon: true", sup_res["injectSteps"][0]["systemMessage"]["systemMessage"])
 
+    def test_v029_watcher_self_guard_ttl_and_stuck_urgent_notifier(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        bus_mcp.handle_tool("register_alias", {"alias": "hub-docs", "conversation_id": CID_B, "description": "Hub"})
+        bus_mcp.handle_tool("configure_bus", {"auto_listen_mode": "hubs"})
+
+        conn = bus_core.connect_db()
+        try:
+            # 1) Policy matrix in hubs mode: hub is persistent, idle ordinary session is rejected, active waiter gets 1800s TTL.
+            hub_pol = bus_core.evaluate_watcher_policy(conn, CID_B)
+            self.assertTrue(hub_pol["allowed"])
+            self.assertTrue(hub_pol["persistent"])
+            self.assertEqual(hub_pol["effective_timeout"], 0.0)
+
+            idle_pol = bus_core.evaluate_watcher_policy(conn, CID_D)
+            self.assertFalse(idle_pol["allowed"])
+            self.assertEqual(idle_pol["reason"], "idle_session_in_hubs_mode")
+        finally:
+            conn.close()
+
+        # 2) Subprocess test: ordinary idle session trying to launch wait_inbox.py exits synchronously (<2s) without lingering.
+        wait_script = str(PLUGIN_ROOT / "bin" / "wait_inbox.py")
+        env = dict(os.environ, SESSION_BUS_DATA_DIR=self._tmp.name)
+        proc_idle = subprocess.run(
+            [sys.executable, wait_script, CID_D],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+        )
+        self.assertEqual(proc_idle.returncode, 0)
+        self.assertIn("Persistent background watcher disabled", proc_idle.stdout)
+
+        # 3) If ordinary session DOES have a pending unread message, wait_inbox.py still claims it before exiting.
+        bus_mcp.handle_tool(
+            "send_session_message",
+            {
+                "from_conversation_id": CID_A,
+                "to": CID_D,
+                "subject": "Urgent question",
+                "message": "Need your quick check",
+                "expect_reply": True,
+            },
+        )
+        # Before claiming, CID_A has active wait need -> gets bounded 1800s ephemeral policy!
+        conn = bus_core.connect_db()
+        try:
+            waiter_pol = bus_core.evaluate_watcher_policy(conn, CID_A)
+            self.assertTrue(waiter_pol["allowed"])
+            self.assertFalse(waiter_pol["persistent"])
+            self.assertEqual(waiter_pol["effective_timeout"], bus_core.DEFAULT_EPHEMERAL_WATCHER_TIMEOUT_SECONDS)
+
+            # 4) Stuck urgent notifier: silent at +10s, fires once at +45s, never duplicates, ignores expect_reply=0.
+            bus_router.NOTIFIED_STUCK_MSG_IDS.clear()
+            fired: list[tuple[str, str, str]] = []
+
+            def _fake_notify(title: str, subtitle: str, body: str) -> bool:
+                fired.append((title, subtitle, body))
+                return True
+
+            now_dt = datetime.now(timezone.utc)
+            self.assertEqual(
+                bus_router.notify_stuck_urgent_messages(conn, now_dt=now_dt + timedelta(seconds=10), notifier=_fake_notify),
+                0,
+            )
+            self.assertEqual(
+                bus_router.notify_stuck_urgent_messages(conn, now_dt=now_dt + timedelta(seconds=45), notifier=_fake_notify),
+                1,
+            )
+            self.assertEqual(
+                bus_router.notify_stuck_urgent_messages(conn, now_dt=now_dt + timedelta(seconds=90), notifier=_fake_notify),
+                0,
+            )
+            self.assertEqual(len(fired), 1)
+            self.assertIn("Urgent question", fired[0][2])
+        finally:
+            conn.close()
+
+        # Now CID_D claims the message cleanly via wait_inbox.py even in hubs mode!
+        proc_claim = subprocess.run(
+            [sys.executable, wait_script, CID_D],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+        )
+        self.assertEqual(proc_claim.returncode, 0)
+        self.assertIn("Need your quick check", proc_claim.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

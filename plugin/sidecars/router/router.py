@@ -32,9 +32,12 @@ SUPERVISE_STALLED_RUNNING_SECONDS = bus_core.DEFAULT_STALLED_RUNNING_SECONDS
 MAX_PUSH_ATTEMPTS = 4
 MAX_BUSY_WAIT_SECONDS = 120.0
 AGENTAPI_SIGKILL_COOLDOWN_SECONDS = 600.0
+URGENT_STUCK_NOTIFY_SECONDS = 30.0
+URGENT_NOTIFY_MAX_AGE_SECONDS = 3600.0
 RUNNING = True
 BUSY_WAIT_STARTED: dict[str, float] = {}
 AGENTAPI_COOLDOWN_UNTIL = 0.0
+NOTIFIED_STUCK_MSG_IDS: set[str] = set()
 
 
 def _handle_stop(signum, frame):
@@ -517,6 +520,84 @@ def process_supervised_children(
     return alerted
 
 
+def _send_macos_notification(title: str, subtitle: str, body: str) -> bool:
+    if sys.platform != "darwin":
+        return False
+
+    def _esc(val: str) -> str:
+        return (val or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")[:200]
+
+    script = (
+        f'display notification "{_esc(body)}" '
+        f'with title "{_esc(title)}" '
+        f'subtitle "{_esc(subtitle)}"'
+    )
+    try:
+        proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=4)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def notify_stuck_urgent_messages(
+    conn,
+    *,
+    stuck_seconds: float = URGENT_STUCK_NOTIFY_SECONDS,
+    max_age_seconds: float = URGENT_NOTIFY_MAX_AGE_SECONDS,
+    now_dt: datetime | None = None,
+    notifier=_send_macos_notification,
+) -> int:
+    """Alert the user once on macOS if an expect_reply=1 message stalls on an asleep target."""
+    if bus_core.router_push_ready(conn):
+        return 0
+    cur_dt = now_dt or datetime.now(timezone.utc)
+    rows = conn.execute(
+        """
+        SELECT msg_id, from_conversation_id, from_title, to_conversation_id, to_title, subject, created_at
+        FROM messages
+        WHERE expect_reply = 1
+          AND status IN ('queued', 'queued_watcher', 'push_failed', 'inbox_only')
+          AND (read_at = '' OR read_at IS NULL)
+        ORDER BY created_at ASC
+        LIMIT 15
+        """
+    ).fetchall()
+    if not rows:
+        return 0
+
+    sent = 0
+    active_cids = {w["conversation_id"] for w in bus_core.get_active_watchers(conn)}
+    for row in rows:
+        msg = dict(row)
+        msg_id = msg["msg_id"]
+        if msg_id in NOTIFIED_STUCK_MSG_IDS:
+            continue
+        if msg["to_conversation_id"] in active_cids:
+            continue
+        created_dt = bus_core.parse_iso_utc(msg.get("created_at"))
+        if not created_dt:
+            continue
+        age = (cur_dt - created_dt).total_seconds()
+        if age < stuck_seconds or age > max_age_seconds:
+            continue
+        sender = (msg.get("from_title") or msg["from_conversation_id"][:8]).strip()
+        target = (msg.get("to_title") or msg["to_conversation_id"][:8]).strip()
+        subj = (msg.get("subject") or "Cross-project question").strip()
+        NOTIFIED_STUCK_MSG_IDS.add(msg_id)
+        if len(NOTIFIED_STUCK_MSG_IDS) > 500:
+            NOTIFIED_STUCK_MSG_IDS.clear()
+            NOTIFIED_STUCK_MSG_IDS.add(msg_id)
+        ok = notifier(
+            "Session Bus · Urgent Reply Waiting",
+            f"{sender} -> {target}",
+            f"'{subj}' waiting {int(age)}s for asleep session {target}. Open {target} to deliver.",
+        )
+        if ok:
+            sent += 1
+            log(f"Sent stuck-urgent macOS notification for {msg_id} ({sender} -> {target})")
+    return sent
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
@@ -546,6 +627,7 @@ def main() -> None:
                     agentapi_label = " ".join(agentapi_cmd)
                 if now_mono - last_supervise >= SUPERVISE_INTERVAL_SECONDS:
                     process_supervised_children(conn)
+                    notify_stuck_urgent_messages(conn)
                     last_supervise = now_mono
                 pushed, failed, err = process_queued_messages(conn, agentapi_cmd)
                 process_queued_commands(conn, agentapi_cmd)

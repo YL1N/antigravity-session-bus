@@ -18,6 +18,7 @@ import uuid
 CURRENT_SCHEMA_VERSION = 3
 DEFAULT_SUPERVISE_TTL_MINUTES = 60
 DEFAULT_STALLED_RUNNING_SECONDS = 240.0
+DEFAULT_EPHEMERAL_WATCHER_TIMEOUT_SECONDS = 1800.0
 _INITIALIZED_DB_PATHS: set[str] = set()
 
 DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "session-bus"
@@ -347,6 +348,92 @@ def has_active_wait_need(
     return pending_reply is not None
 
 
+def evaluate_watcher_policy(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    explicit_timeout: float = 0.0,
+    in_reply_to: str = "",
+) -> dict:
+    """Decide whether `wait_inbox.py` should stay running for `conversation_id` and its TTL.
+
+    Prevents stale-context ghost re-arming and infinite background tasks in ordinary sessions:
+    - `off`: never keep a background watcher alive.
+    - `all`: persistent watcher allowed (uses explicit_timeout or infinite).
+    - `hubs`: registered hub aliases stay persistently armed (when native push is unavailable);
+      ordinary sessions are allowed ONLY while actively waiting for a reply / supervised child
+      (or explicit `--in-reply-to`), with a bounded default TTL (30 min).
+    - `fallback`: NO persistent idle watchers (not even hubs); only ephemeral active waiters
+      are allowed, with a bounded default TTL (30 min).
+    """
+    mode = get_setting(conn, "auto_listen_mode", "fallback")
+    timeout_val = max(0.0, float(explicit_timeout or 0.0))
+
+    if in_reply_to:
+        eff = timeout_val if timeout_val > 0 else DEFAULT_EPHEMERAL_WATCHER_TIMEOUT_SECONDS
+        return {
+            "allowed": True,
+            "persistent": False,
+            "effective_timeout": eff,
+            "mode": mode,
+            "reason": "explicit_reply_wait",
+        }
+
+    if mode == "off":
+        return {
+            "allowed": False,
+            "persistent": False,
+            "effective_timeout": 0.0,
+            "mode": mode,
+            "reason": "auto_listen_mode=off",
+        }
+
+    if mode == "all":
+        return {
+            "allowed": True,
+            "persistent": True,
+            "effective_timeout": timeout_val,
+            "mode": mode,
+            "reason": "mode=all",
+        }
+
+    if router_push_ready(conn):
+        return {
+            "allowed": False,
+            "persistent": False,
+            "effective_timeout": 0.0,
+            "mode": mode,
+            "reason": "native_push_ready",
+        }
+
+    is_hub = is_registered_hub(conn, conversation_id)
+    if mode == "hubs" and is_hub:
+        return {
+            "allowed": True,
+            "persistent": True,
+            "effective_timeout": timeout_val,
+            "mode": mode,
+            "reason": "registered_hub",
+        }
+
+    if has_active_wait_need(conn, conversation_id):
+        eff = timeout_val if timeout_val > 0 else DEFAULT_EPHEMERAL_WATCHER_TIMEOUT_SECONDS
+        return {
+            "allowed": True,
+            "persistent": False,
+            "effective_timeout": eff,
+            "mode": mode,
+            "reason": "active_waiter",
+        }
+
+    return {
+        "allowed": False,
+        "persistent": False,
+        "effective_timeout": 0.0,
+        "mode": mode,
+        "reason": f"idle_session_in_{mode}_mode",
+    }
+
+
 def should_prompt_auto_arm(
     conn: sqlite3.Connection,
     conversation_id: str,
@@ -357,7 +444,7 @@ def should_prompt_auto_arm(
     mode = get_setting(conn, "auto_listen_mode", "fallback")
     if mode == "off":
         return False
-    if mode == "fallback" and router_push_ready(conn):
+    if mode in ("fallback", "hubs") and router_push_ready(conn):
         # Native Sidecar agentapi send-message wakes any conversation directly without idle watchers.
         return False
     if get_active_watchers(conn, conversation_id):
@@ -384,7 +471,7 @@ def should_prompt_auto_arm(
     active_waiter = has_active_wait_need(conn, conversation_id)
 
     if mode == "hubs":
-        if not active_waiter and not (is_hub and invocation_num <= 1):
+        if not active_waiter and not is_hub:
             return False
     elif mode == "fallback":
         # When native agentapi push is unavailable, avoid arming persistent watchers on ANY
