@@ -22,6 +22,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PLUGIN_ROOT / "lib"))
 
 import bus_core  # noqa: E402
+import cdp_ui  # noqa: E402
 
 POLL_INTERVAL_SECONDS = 1.0
 HEARTBEAT_INTERVAL_SECONDS = 5.0
@@ -609,6 +610,9 @@ def main() -> None:
         f"has_ls_api={bus_core.ls_api_available()}"
     )
 
+    ui_bridge = cdp_ui.CdpUiBridge(log_fn=log)
+    ui_bridge.start()
+
     last_sync = 0.0
     last_beat = 0.0
     last_supervise = 0.0
@@ -652,6 +656,7 @@ def main() -> None:
                     conn = None
             time.sleep(POLL_INTERVAL_SECONDS)
     finally:
+        ui_bridge.stop()
         if conn is not None:
             try:
                 conn.close()

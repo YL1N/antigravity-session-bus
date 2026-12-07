@@ -810,6 +810,82 @@ class SessionBusTests(unittest.TestCase):
         self.assertEqual(proc_claim.returncode, 0)
         self.assertIn("Need your quick check", proc_claim.stdout)
 
+    def test_v030_per_session_listen_policy_override_ui_bridge_and_live_sleep_exit(self) -> None:
+        import cdp_ui
+
+        # 1) Trusted-Types safety & script assembly
+        script = cdp_ui.build_injected_script()
+        self.assertNotIn("innerHTML", script)
+        self.assertIn("__agySessionBusBridge", script)
+        self.assertIn("0.3.0", script)
+
+        # 2) Per-session override beats global mode in both directions
+        bus_mcp.handle_tool("register_alias", {"alias": "hub-main", "conversation_id": CID_B, "description": "Hub"})
+        bus_mcp.handle_tool("configure_bus", {"auto_listen_mode": "hubs"})
+
+        # Pin ordinary session CID_D -> must arm even in hubs mode!
+        pinned = bus_mcp.handle_tool("set_session_listen", {"target": CID_D, "policy": "always"})
+        self.assertEqual(pinned["listen_policy"], "always")
+        self.assertEqual(pinned["effective_mode"], "always")
+        hook_d = session_hook.handle(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": CID_D,
+                "invocationNum": 2,
+                "cwd": "/tmp/pinned",
+                "lastUserInput": "keep alive",
+            }
+        )
+        self.assertIn("[SESSION-BUS AUTO-START]", hook_d["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Put registered hub CID_B to sleep -> overrides hubs & all modes!
+        asleep = bus_mcp.handle_tool("set_session_listen", {"target": "hub-main", "policy": "sleep"})
+        self.assertEqual(asleep["listen_policy"], "sleep")
+        self.assertEqual(asleep["effective_mode"], "sleep")
+        hook_b = session_hook.handle(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": CID_B,
+                "invocationNum": 0,
+                "cwd": "/tmp/hub",
+                "lastUserInput": "sleep now",
+            }
+        )
+        self.assertEqual(hook_b, {})
+
+        # 3) UI bridge toggle_session flips sleep <-> always cleanly
+        t1 = cdp_ui.dispatch_bridge_action("toggle_session", {"conversationId": CID_B, "activeConversationId": CID_B})
+        self.assertTrue(t1["ok"])
+        self.assertEqual(t1["state"]["effective_mode"], "always")
+        self.assertEqual(t1["overview"]["current"]["effective_mode"], "always")
+
+        t2 = cdp_ui.dispatch_bridge_action("toggle_session", {"conversationId": CID_B, "activeConversationId": CID_B})
+        self.assertTrue(t2["ok"])
+        self.assertEqual(t2["state"]["effective_mode"], "sleep")
+
+        # 4) Live wait_inbox.py exits within ~2.5s when user flips pinned -> sleep!
+        wait_script = str(PLUGIN_ROOT / "bin" / "wait_inbox.py")
+        env = dict(os.environ, SESSION_BUS_DATA_DIR=self._tmp.name)
+        proc = subprocess.Popen(
+            [sys.executable, wait_script, CID_D, "--poll-interval", "0.2"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            import time as _time
+            _time.sleep(0.5)
+            self.assertIsNone(proc.poll(), "Pinned session watcher should stay alive")
+            bus_mcp.handle_tool("set_session_listen", {"target": CID_D, "policy": "sleep"})
+            out, _ = proc.communicate(timeout=6)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("SLEEP mode", out)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
 
 if __name__ == "__main__":
     unittest.main()

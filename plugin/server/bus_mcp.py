@@ -287,6 +287,31 @@ TOOLS = [
             "required": ["from_conversation_id", "target", "question"],
         },
     },
+    {
+        "name": "set_session_listen",
+        "description": (
+            "Set per-session Session Bus listening policy for any conversation: "
+            "'always' (pinned persistent listener), 'sleep' (never arm background watcher; "
+            "PreInvocation hook only), or 'default' (inherit global auto_listen_mode)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Conversation UUID, alias, or unambiguous title.",
+                },
+                "policy": {
+                    "type": "string",
+                    "enum": ["always", "sleep", "default"],
+                    "description": "'always' = persistent listening, 'sleep' = asleep/hook-only, 'default' = follow global mode.",
+                },
+            },
+            "required": ["target", "policy"],
+        },
+    },
 ]
 
 
@@ -334,6 +359,14 @@ def handle_tool(name: str, args: dict) -> dict:
             mode = args["auto_listen_mode"]
             bus_core.set_setting(conn, "auto_listen_mode", mode)
             return {"auto_listen_mode": mode}
+
+        if name == "set_session_listen":
+            raw_target = str(args["target"]).strip()
+            if bus_core.UUID_RE.match(raw_target):
+                cid = raw_target
+            else:
+                cid, _ = bus_core.resolve_target(conn, raw_target)
+            return bus_core.set_session_listen_policy(conn, cid, args["policy"])
 
         if name == "list_sessions":
             sessions = bus_core.list_all_sessions(
@@ -415,6 +448,12 @@ def handle_tool(name: str, args: dict) -> dict:
                 "stalled_seconds": stalled_seconds,
                 "fallback_recommended": fallback_recommended,
                 "listening": bool(bus_core.get_active_watchers(conn, cid)),
+                "listen_policy": bus_core.get_session_listen_policy(conn, cid) or "default",
+                "effective_listen_mode": bus_core.resolve_effective_listen_mode(
+                    bus_core.get_setting(conn, "auto_listen_mode", "fallback"),
+                    bus_core.get_session_listen_policy(conn, cid),
+                    bool(aliases_by_cid.get(cid, [])),
+                ),
                 "updated_at": updated_at,
                 "recent_messages": tail,
             }

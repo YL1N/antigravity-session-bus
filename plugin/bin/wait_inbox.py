@@ -33,6 +33,7 @@ import bus_core  # noqa: E402
 
 STOP = False
 HEARTBEAT_INTERVAL_SECONDS = 10.0
+POLICY_CHECK_INTERVAL_SECONDS = 2.0
 EPHEMERAL_IDLE_GRACE_SECONDS = 45.0
 
 
@@ -195,6 +196,7 @@ def main() -> int:
         registered = True
         # Spread heartbeats across concurrent watchers to avoid thundering-herd lock spikes.
         last_beat = time.monotonic() - random.uniform(0.0, 3.0)
+        last_policy_check = time.monotonic()
         ephemeral_no_need_since: float | None = None
 
         while not STOP:
@@ -211,33 +213,41 @@ def main() -> int:
                 if now_mono - last_beat >= HEARTBEAT_INTERVAL_SECONDS:
                     bus_core.register_watcher(conn, cid, pid, mode, ppid=initial_ppid)
                     last_beat = now_mono
-                    # Re-check policy on heartbeat so mode changes or completed waits release background tasks cleanly.
-                    if not args.force:
-                        live_pol = bus_core.evaluate_watcher_policy(
-                            conn,
-                            cid,
-                            explicit_timeout=args.timeout,
-                            in_reply_to=args.in_reply_to,
-                        )
-                        if not live_pol["allowed"]:
-                            if not persistent:
-                                if ephemeral_no_need_since is None:
-                                    ephemeral_no_need_since = now_mono
-                                elif (now_mono - ephemeral_no_need_since) >= EPHEMERAL_IDLE_GRACE_SECONDS:
-                                    print(
-                                        "[SESSION-BUS WATCHER] Pending reply/callback already resolved; "
-                                        "exiting cleanly (do not re-arm)."
-                                    )
-                                    return 0
-                            else:
+
+                if not args.force and (now_mono - last_policy_check >= POLICY_CHECK_INTERVAL_SECONDS):
+                    last_policy_check = now_mono
+                    # Re-check policy frequently so per-session UI toggle (常驻 -> 休眠) takes effect within ~2s.
+                    live_pol = bus_core.evaluate_watcher_policy(
+                        conn,
+                        cid,
+                        explicit_timeout=args.timeout,
+                        in_reply_to=args.in_reply_to,
+                    )
+                    if not live_pol["allowed"]:
+                        if live_pol["reason"] == "session_policy=sleep":
+                            print(
+                                "[SESSION-BUS WATCHER] User switched this conversation to SLEEP mode. "
+                                "Listener stopped cleanly; do not re-arm."
+                            )
+                            return 0
+                        if not persistent:
+                            if ephemeral_no_need_since is None:
+                                ephemeral_no_need_since = now_mono
+                            elif (now_mono - ephemeral_no_need_since) >= EPHEMERAL_IDLE_GRACE_SECONDS:
                                 print(
-                                    f"[SESSION-BUS WATCHER] Policy changed (mode={live_pol['mode']}, "
-                                    f"reason={live_pol['reason']}); exiting cleanly."
+                                    "[SESSION-BUS WATCHER] Pending reply/callback already resolved; "
+                                    "exiting cleanly (do not re-arm)."
                                 )
                                 return 0
                         else:
-                            ephemeral_no_need_since = None
-                            persistent = bool(live_pol["persistent"])
+                            print(
+                                f"[SESSION-BUS WATCHER] Policy changed (mode={live_pol['mode']}, "
+                                f"reason={live_pol['reason']}); exiting cleanly."
+                            )
+                            return 0
+                    else:
+                        ephemeral_no_need_since = None
+                        persistent = bool(live_pol["persistent"])
             except sqlite3.OperationalError as exc:
                 if not bus_core.is_sqlite_lock_error(exc):
                     raise

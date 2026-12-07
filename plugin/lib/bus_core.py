@@ -15,10 +15,11 @@ import urllib.error
 import urllib.request
 import uuid
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 DEFAULT_SUPERVISE_TTL_MINUTES = 60
 DEFAULT_STALLED_RUNNING_SECONDS = 240.0
 DEFAULT_EPHEMERAL_WATCHER_TIMEOUT_SECONDS = 1800.0
+VALID_LISTEN_POLICIES = {"", "default", "always", "sleep"}
 _INITIALIZED_DB_PATHS: set[str] = set()
 
 DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "session-bus"
@@ -153,7 +154,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             tags TEXT DEFAULT '[]',
             source TEXT DEFAULT '',
             updated_at TEXT DEFAULT '',
-            last_seen_at TEXT DEFAULT ''
+            last_seen_at TEXT DEFAULT '',
+            listen_policy TEXT DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS aliases (
@@ -263,6 +265,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
     if "parent_conversation_id" not in cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN parent_conversation_id TEXT DEFAULT ''")
+    if "listen_policy" not in cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN listen_policy TEXT DEFAULT ''")
     wcols = {r["name"] for r in conn.execute("PRAGMA table_info(watchers)").fetchall()}
     if "ppid" not in wcols:
         conn.execute("ALTER TABLE watchers ADD COLUMN ppid INTEGER DEFAULT 0")
@@ -306,6 +310,216 @@ def is_registered_hub(conn: sqlite3.Connection, conversation_id: str) -> bool:
         "SELECT 1 FROM aliases WHERE conversation_id = ? LIMIT 1", (conversation_id,)
     ).fetchone()
     return row is not None
+
+
+def get_session_listen_policy(conn: sqlite3.Connection, conversation_id: str) -> str:
+    """Return explicit per-session override: '' (default), 'always', or 'sleep'."""
+    if not conversation_id:
+        return ""
+    row = run_with_db_retry(
+        conn,
+        lambda: conn.execute(
+            "SELECT listen_policy FROM sessions WHERE conversation_id = ? LIMIT 1",
+            (conversation_id,),
+        ).fetchone(),
+    )
+    raw = (row["listen_policy"] or "").strip().lower() if row else ""
+    return raw if raw in ("always", "sleep") else ""
+
+
+def count_unread_messages_by_cid(conn: sqlite3.Connection) -> dict[str, int]:
+    rows = run_with_db_retry(
+        conn,
+        lambda: conn.execute(
+            """
+            SELECT to_conversation_id, COUNT(*) AS cnt
+            FROM messages
+            WHERE status IN ('queued', 'queued_watcher', 'push_failed', 'inbox_only')
+              AND (read_at = '' OR read_at IS NULL)
+            GROUP BY to_conversation_id
+            """
+        ).fetchall(),
+    )
+    return {r["to_conversation_id"]: int(r["cnt"]) for r in rows}
+
+
+def resolve_effective_listen_mode(
+    mode: str, session_policy: str, is_hub: bool
+) -> str:
+    """Resolve effective steady-state listen mode ('always' or 'sleep') for UI & policy."""
+    if session_policy == "always":
+        return "always"
+    if session_policy == "sleep":
+        return "sleep"
+    if mode == "all":
+        return "always"
+    if mode == "hubs" and is_hub:
+        return "always"
+    return "sleep"
+
+
+def get_session_listen_state(conn: sqlite3.Connection, conversation_id: str) -> dict:
+    mode = get_setting(conn, "auto_listen_mode", "fallback")
+    push_ready = router_push_ready(conn)
+    row = run_with_db_retry(
+        conn,
+        lambda: conn.execute(
+            "SELECT title, project_id, listen_policy FROM sessions WHERE conversation_id = ? LIMIT 1",
+            (conversation_id,),
+        ).fetchone(),
+    )
+    _, aliases_by_cid = get_aliases_map(conn)
+    aliases = aliases_by_cid.get(conversation_id, [])
+    is_hub = bool(aliases)
+    raw_policy = ((row["listen_policy"] or "").strip().lower() if row else "")
+    session_policy = raw_policy if raw_policy in ("always", "sleep") else ""
+    effective_mode = resolve_effective_listen_mode(mode, session_policy, is_hub)
+    watchers = get_active_watchers(conn, conversation_id)
+    unread_map = count_unread_messages_by_cid(conn)
+    title = (row["title"] or "").strip() if row else ""
+    if not title and aliases:
+        title = aliases[0]
+    return {
+        "conversation_id": conversation_id,
+        "title": title,
+        "project_id": (row["project_id"] or "") if row else "",
+        "aliases": aliases,
+        "is_hub": is_hub,
+        "listen_policy": session_policy or "default",
+        "effective_mode": effective_mode,
+        "listening": bool(watchers),
+        "watcher_pids": [int(w["pid"]) for w in watchers],
+        "unread_count": int(unread_map.get(conversation_id, 0)),
+        "has_active_wait_need": has_active_wait_need(conn, conversation_id),
+        "auto_listen_mode": mode,
+        "push_ready": bool(push_ready),
+    }
+
+
+def set_session_listen_policy(
+    conn: sqlite3.Connection, conversation_id: str, policy: str
+) -> dict:
+    clean_cid = (conversation_id or "").strip()
+    if not clean_cid:
+        raise ValueError("conversation_id is required")
+    norm = (policy or "").strip().lower()
+    if norm not in VALID_LISTEN_POLICIES:
+        raise ValueError(f"Invalid listen policy {policy!r}; expected 'always', 'sleep', or 'default'.")
+    stored = "" if norm in ("", "default") else norm
+    now = utc_now_iso()
+
+    def _op() -> None:
+        conn.execute(
+            """
+            INSERT INTO sessions (conversation_id, listen_policy, source, updated_at, last_seen_at)
+            VALUES (?, ?, 'policy_toggle', ?, ?)
+            ON CONFLICT(conversation_id) DO UPDATE SET
+                listen_policy = excluded.listen_policy,
+                last_seen_at = excluded.last_seen_at
+            """,
+            (clean_cid, stored, now, now),
+        )
+        if stored == "always":
+            conn.execute("DELETE FROM auto_arm_state WHERE conversation_id = ?", (clean_cid,))
+        conn.commit()
+
+    run_with_db_retry(conn, _op)
+    return get_session_listen_state(conn, clean_cid)
+
+
+def list_ui_session_states(
+    conn: sqlite3.Connection, active_cid: str = "", limit: int = 18
+) -> dict:
+    """Return compact per-session listen states for the Antigravity UI toggle & popover."""
+    mode = get_setting(conn, "auto_listen_mode", "fallback")
+    push_ready = router_push_ready(conn)
+    _, aliases_by_cid = get_aliases_map(conn)
+    watchers = get_active_watchers(conn)
+    watchers_by_cid: dict[str, list[int]] = {}
+    for w in watchers:
+        watchers_by_cid.setdefault(w["conversation_id"], []).append(int(w["pid"]))
+    unread_map = count_unread_messages_by_cid(conn)
+
+    rows = run_with_db_retry(
+        conn,
+        lambda: conn.execute(
+            """
+            SELECT conversation_id, title, project_id, listen_policy, parent_conversation_id,
+                   COALESCE(NULLIF(updated_at, ''), last_seen_at) AS sort_ts
+            FROM sessions
+            ORDER BY sort_ts DESC
+            LIMIT 200
+            """
+        ).fetchall(),
+    )
+    items_by_cid: dict[str, dict] = {}
+    for r in rows:
+        cid = r["conversation_id"]
+        if r["parent_conversation_id"]:
+            continue
+        title = (r["title"] or "").strip()
+        if title.startswith("[Bus Helper]") or title.startswith("[session-bus"):
+            continue
+        aliases = aliases_by_cid.get(cid, [])
+        is_hub = bool(aliases)
+        raw_p = (r["listen_policy"] or "").strip().lower()
+        sp = raw_p if raw_p in ("always", "sleep") else ""
+        eff = resolve_effective_listen_mode(mode, sp, is_hub)
+        pids = watchers_by_cid.get(cid, [])
+        items_by_cid[cid] = {
+            "conversation_id": cid,
+            "title": title or (aliases[0] if aliases else cid[:8]),
+            "project_id": r["project_id"] or "",
+            "aliases": aliases,
+            "is_hub": is_hub,
+            "listen_policy": sp or "default",
+            "effective_mode": eff,
+            "listening": bool(pids),
+            "watcher_pids": pids,
+            "unread_count": int(unread_map.get(cid, 0)),
+            "sort_ts": r["sort_ts"] or "",
+        }
+
+    # Ensure every registered hub, unread target, active watcher, and active_cid is represented.
+    must_include = set(aliases_by_cid.keys()) | set(unread_map.keys()) | set(watchers_by_cid.keys())
+    if active_cid:
+        must_include.add(active_cid)
+    for cid in must_include:
+        if cid not in items_by_cid:
+            st = get_session_listen_state(conn, cid)
+            st["title"] = st["title"] or cid[:8]
+            st["sort_ts"] = ""
+            items_by_cid[cid] = st
+
+    def _rank(item: dict):
+        return (
+            1 if item["conversation_id"] == active_cid else 0,
+            1 if item["unread_count"] > 0 else 0,
+            1 if item["is_hub"] else 0,
+            1 if item["effective_mode"] == "always" else 0,
+            1 if item["listening"] else 0,
+            item.get("sort_ts") or "",
+        )
+
+    ordered = sorted(items_by_cid.values(), key=_rank, reverse=True)[: max(5, min(limit, 40))]
+    for it in ordered:
+        it.pop("sort_ts", None)
+
+    current = items_by_cid.get(active_cid) if active_cid else None
+    if current:
+        current = dict(current)
+        current.pop("sort_ts", None)
+        current["auto_listen_mode"] = mode
+        current["push_ready"] = bool(push_ready)
+
+    return {
+        "ok": True,
+        "auto_listen_mode": mode,
+        "push_ready": bool(push_ready),
+        "total_unread": sum(unread_map.values()),
+        "current": current,
+        "sessions": ordered,
+    }
 
 
 def has_active_wait_need(
@@ -356,14 +570,14 @@ def evaluate_watcher_policy(
 ) -> dict:
     """Decide whether `wait_inbox.py` should stay running for `conversation_id` and its TTL.
 
-    Prevents stale-context ghost re-arming and infinite background tasks in ordinary sessions:
-    - `off`: never keep a background watcher alive.
-    - `all`: persistent watcher allowed (uses explicit_timeout or infinite).
-    - `hubs`: registered hub aliases stay persistently armed (when native push is unavailable);
-      ordinary sessions are allowed ONLY while actively waiting for a reply / supervised child
-      (or explicit `--in-reply-to`), with a bounded default TTL (30 min).
-    - `fallback`: NO persistent idle watchers (not even hubs); only ephemeral active waiters
-      are allowed, with a bounded default TTL (30 min).
+    Per-session `listen_policy` takes highest priority:
+    - `sleep`: never keep a background watcher alive (even for hubs or `all` mode).
+    - `always`: stay persistently armed (when native push is unavailable), even in `hubs`/`fallback`/`off` mode.
+    - `''` (default): inherit global `auto_listen_mode`:
+      - `off`: never keep a background watcher alive.
+      - `all`: persistent watcher allowed.
+      - `hubs`: registered hub aliases stay persistently armed; ordinary sessions only while actively waiting (30m TTL).
+      - `fallback`: no persistent idle watchers; only ephemeral active waiters (30m TTL).
     """
     mode = get_setting(conn, "auto_listen_mode", "fallback")
     timeout_val = max(0.0, float(explicit_timeout or 0.0))
@@ -376,6 +590,33 @@ def evaluate_watcher_policy(
             "effective_timeout": eff,
             "mode": mode,
             "reason": "explicit_reply_wait",
+        }
+
+    session_policy = get_session_listen_policy(conn, conversation_id)
+    if session_policy == "sleep":
+        return {
+            "allowed": False,
+            "persistent": False,
+            "effective_timeout": 0.0,
+            "mode": mode,
+            "reason": "session_policy=sleep",
+        }
+
+    if session_policy == "always":
+        if router_push_ready(conn):
+            return {
+                "allowed": False,
+                "persistent": False,
+                "effective_timeout": 0.0,
+                "mode": mode,
+                "reason": "native_push_ready",
+            }
+        return {
+            "allowed": True,
+            "persistent": True,
+            "effective_timeout": timeout_val,
+            "mode": mode,
+            "reason": "session_policy=always",
         }
 
     if mode == "off":
@@ -442,18 +683,14 @@ def should_prompt_auto_arm(
 ) -> bool:
     """Return True if this conversation should receive an auto-arm system instruction."""
     mode = get_setting(conn, "auto_listen_mode", "fallback")
-    if mode == "off":
-        return False
-    if mode in ("fallback", "hubs") and router_push_ready(conn):
-        # Native Sidecar agentapi send-message wakes any conversation directly without idle watchers.
-        return False
     if get_active_watchers(conn, conversation_id):
         return False
 
     row = conn.execute(
-        "SELECT title, tags, parent_conversation_id FROM sessions WHERE conversation_id = ?",
+        "SELECT title, tags, parent_conversation_id, listen_policy FROM sessions WHERE conversation_id = ?",
         (conversation_id,),
     ).fetchone()
+    session_policy = ""
     if row:
         if row["parent_conversation_id"]:
             return False
@@ -466,25 +703,41 @@ def should_prompt_auto_arm(
             tags = []
         if "session-bus-helper" in tags or "session-bus-test" in tags:
             return False
+        raw_p = (row["listen_policy"] or "").strip().lower()
+        if raw_p in ("always", "sleep"):
+            session_policy = raw_p
 
-    is_hub = is_registered_hub(conn, conversation_id)
-    active_waiter = has_active_wait_need(conn, conversation_id)
+    if session_policy == "sleep":
+        return False
 
-    if mode == "hubs":
-        if not active_waiter and not is_hub:
-            return False
-    elif mode == "fallback":
-        # When native agentapi push is unavailable, avoid arming persistent watchers on ANY
-        # idle conversation (including maintenance hubs), because Antigravity wakes every
-        # conversation that had an active background task on server restart / account switch.
-        # Auto-arm ONLY ephemeral sessions actively awaiting a cross-project reply or
-        # supervised child callback.
-        if not active_waiter:
+    if session_policy == "always":
+        if router_push_ready(conn):
             return False
     else:
-        # mode == 'all'
-        if invocation_num > 1 and not active_waiter:
+        if mode == "off":
             return False
+        if mode in ("fallback", "hubs") and router_push_ready(conn):
+            # Native Sidecar agentapi send-message wakes any conversation directly without idle watchers.
+            return False
+
+        is_hub = is_registered_hub(conn, conversation_id)
+        active_waiter = has_active_wait_need(conn, conversation_id)
+
+        if mode == "hubs":
+            if not active_waiter and not is_hub:
+                return False
+        elif mode == "fallback":
+            # When native agentapi push is unavailable, avoid arming persistent watchers on ANY
+            # idle conversation (including maintenance hubs), because Antigravity wakes every
+            # conversation that had an active background task on server restart / account switch.
+            # Auto-arm ONLY ephemeral sessions actively awaiting a cross-project reply or
+            # supervised child callback.
+            if not active_waiter:
+                return False
+        else:
+            # mode == 'all'
+            if invocation_num > 1 and not active_waiter:
+                return False
 
     now_ts = time.time()
     prev = conn.execute(
@@ -988,10 +1241,20 @@ def list_all_sessions(
 
     active_watchers = get_active_watchers(conn)
     watching_cids = {w["conversation_id"] for w in active_watchers}
+    mode = get_setting(conn, "auto_listen_mode", "fallback")
+    policy_rows = {
+        r["conversation_id"]: ((r["listen_policy"] or "").strip().lower())
+        for r in conn.execute("SELECT conversation_id, listen_policy FROM sessions WHERE listen_policy != ''")
+    }
 
     results = list(merged.values())
     for r in results:
-        r["listening"] = r["conversation_id"] in watching_cids
+        cid = r["conversation_id"]
+        sp = policy_rows.get(cid, "")
+        sp = sp if sp in ("always", "sleep") else ""
+        r["listening"] = cid in watching_cids
+        r["listen_policy"] = sp or "default"
+        r["effective_listen_mode"] = resolve_effective_listen_mode(mode, sp, bool(r["aliases"]))
     if project_id:
         results = [r for r in results if r["project_id"] == project_id]
     if query:
