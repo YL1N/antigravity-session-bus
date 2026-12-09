@@ -817,7 +817,7 @@ class SessionBusTests(unittest.TestCase):
         script = cdp_ui.build_injected_script()
         self.assertNotIn("innerHTML", script)
         self.assertIn("__agySessionBusBridge", script)
-        self.assertIn("0.3.0", script)
+        self.assertIn("0.3.1", script)
 
         # 2) Per-session override beats global mode in both directions
         bus_mcp.handle_tool("register_alias", {"alias": "hub-main", "conversation_id": CID_B, "description": "Hub"})
@@ -885,6 +885,34 @@ class SessionBusTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+    def test_v031_sleep_wake_wall_clock_jump_does_not_evict_live_watchers(self) -> None:
+        conn = bus_core.connect_db()
+        try:
+            my_pid = os.getpid()
+            my_ppid = os.getppid()
+            bus_core.register_watcher(conn, CID_A, my_pid, mode="inbox", ppid=my_ppid, replace_mode=True)
+            # Simulate a 20-minute macOS lid-sleep wall-clock jump (stale heartbeat timestamp while pid & ppid are alive).
+            conn.execute(
+                "UPDATE watchers SET last_heartbeat_at = '2026-01-01T00:00:00Z' WHERE conversation_id = ? AND pid = ?",
+                (CID_A, my_pid),
+            )
+            conn.commit()
+
+            active = bus_core.get_active_watchers(conn, CID_A)
+            self.assertEqual(len(active), 1, "Live watcher with alive ppid must survive sleep/wake wall-clock jump")
+            self.assertEqual(active[0]["pid"], my_pid)
+            self.assertFalse(bus_core.is_watcher_superseded(conn, CID_A, my_pid, "inbox"))
+
+            # Dead ppid must STILL be evicted cleanly as an orphan!
+            conn.execute(
+                "UPDATE watchers SET ppid = 999999 WHERE conversation_id = ? AND pid = ?",
+                (CID_A, my_pid),
+            )
+            conn.commit()
+            self.assertEqual(bus_core.get_active_watchers(conn, CID_A), [])
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

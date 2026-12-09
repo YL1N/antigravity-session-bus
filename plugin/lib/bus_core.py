@@ -815,6 +815,26 @@ def is_watcher_registered(conn: sqlite3.Connection, conversation_id: str, pid: i
     return row is not None
 
 
+def is_watcher_superseded(
+    conn: sqlite3.Connection, conversation_id: str, pid: int, mode: str = "inbox"
+) -> bool:
+    """Return True only if a different live watcher PID has taken over (conversation_id, mode)."""
+    rows = run_with_db_retry(
+        conn,
+        lambda: conn.execute(
+            "SELECT pid, ppid FROM watchers WHERE conversation_id = ? AND mode = ? AND pid != ?",
+            (conversation_id, mode, pid),
+        ).fetchall(),
+    )
+    for r in rows:
+        other_pid = int(r["pid"])
+        other_ppid = int(r["ppid"] or 0)
+        parent_ok = (other_ppid == 0) or (other_ppid > 1 and _pid_alive(other_ppid))
+        if _pid_alive(other_pid) and parent_ok:
+            return True
+    return False
+
+
 def unregister_watcher(conn: sqlite3.Connection, conversation_id: str, pid: int) -> None:
     def _op() -> None:
         conn.execute(
@@ -850,12 +870,17 @@ def get_active_watchers(conn: sqlite3.Connection, conversation_id: str = "") -> 
             fresh = (now_dt - dt).total_seconds() <= 35.0
         except ValueError:
             pass
+        pid = int(d["pid"])
         ppid = int(d.get("ppid") or 0)
         parent_ok = (ppid == 0) or (ppid > 1 and _pid_alive(ppid))
-        if fresh and _pid_alive(int(d["pid"])) and parent_ok:
+        # When both pid and ppid (>1) are tracked live OS processes, trust OS liveness over wall-clock
+        # heartbeat age so macOS lid-sleep / wake cycles (>35s wall jump) never evict healthy watchers
+        # and trigger false wakeups across all pinned conversations.
+        liveness_ok = _pid_alive(pid) and parent_ok and (ppid > 1 or fresh)
+        if liveness_ok:
             active.append(d)
         else:
-            stale.append((d["conversation_id"], int(d["pid"])))
+            stale.append((d["conversation_id"], pid))
     if stale:
         def _cleanup() -> None:
             conn.executemany("DELETE FROM watchers WHERE conversation_id = ? AND pid = ?", stale)

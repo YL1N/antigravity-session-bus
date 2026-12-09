@@ -29,7 +29,7 @@ if str(PLUGIN_ROOT / "lib") not in sys.path:
 import bus_core  # noqa: E402
 
 BINDING_NAME = "__agySessionBusBridge"
-UI_VERSION = "0.3.0"
+UI_VERSION = "0.3.1"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 SCRIPT_PATH = Path(__file__).resolve().parent / "ui_injected.js"
 

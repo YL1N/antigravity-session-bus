@@ -196,23 +196,36 @@ def main() -> int:
         registered = True
         # Spread heartbeats across concurrent watchers to avoid thundering-herd lock spikes.
         last_beat = time.monotonic() - random.uniform(0.0, 3.0)
+        last_beat_wall = time.time()
         last_policy_check = time.monotonic()
         ephemeral_no_need_since: float | None = None
 
         while not STOP:
             now_mono = time.monotonic()
+            now_wall = time.time()
             try:
-                if _is_orphaned(conn, initial_ppid, initial_ls_addr) or not bus_core.is_watcher_registered(conn, cid, pid):
+                if _is_orphaned(conn, initial_ppid, initial_ls_addr):
                     return 0
+
+                if bus_core.is_watcher_superseded(conn, cid, pid, mode):
+                    return 0
+
+                # Refresh heartbeat on monotonic interval, wall-clock jump (post-sleep wake),
+                # or if our row was pruned while no newer watcher replaced us.
+                need_beat = (
+                    (now_mono - last_beat >= HEARTBEAT_INTERVAL_SECONDS)
+                    or (abs(now_wall - last_beat_wall) >= HEARTBEAT_INTERVAL_SECONDS)
+                    or (not bus_core.is_watcher_registered(conn, cid, pid))
+                )
+                if need_beat:
+                    bus_core.register_watcher(conn, cid, pid, mode, ppid=initial_ppid)
+                    last_beat = now_mono
+                    last_beat_wall = now_wall
 
                 blocks = _claim_unread_messages(conn, cid, args.in_reply_to)
                 if blocks:
                     print("\n\n========================================\n\n".join(blocks))
                     return 0
-
-                if now_mono - last_beat >= HEARTBEAT_INTERVAL_SECONDS:
-                    bus_core.register_watcher(conn, cid, pid, mode, ppid=initial_ppid)
-                    last_beat = now_mono
 
                 if not args.force and (now_mono - last_policy_check >= POLICY_CHECK_INTERVAL_SECONDS):
                     last_policy_check = now_mono
