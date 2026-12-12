@@ -14,6 +14,7 @@ You can bind persistent role aliases (for example `ops`, `docs`, `plugins`, or `
 - The `Session Bus Router` Sidecar starts automatically with Antigravity and directly wakes **any existing conversation in any project** via `agentapi send-message` within ~1–2 seconds—no per-conversation background listener or manual setup is required while `agentapi` is healthy (`auto_listen_mode="fallback"`).
 - Always pass your own `Conversation ID` (from `<user_information>`) as `from_conversation_id` when calling `send_session_message`, `reply_message`, or `ask_project_session`.
 - Call `list_sessions(query=...)` to locate another project's conversation by title, workspace path, alias, or UUID.
+- Use `set_session_listen(target=..., listen_policy="always" | "sleep" | "default")` (or the titlebar `● 常驻 / ○ 休眠` toggle pill) to control whether a specific conversation stays persistently listening when `agentapi` falls back to `wait_inbox.py`.
 
 ## Asking Another Project's Conversation a Question Mid-Task
 

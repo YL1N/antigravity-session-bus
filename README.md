@@ -19,9 +19,12 @@ In Google Antigravity, each workspace/project runs its own isolated conversation
 - **Discover all conversations across workspaces** (`list_sessions`) and inspect recent messages read-only without spending a turn on the peer (`get_session`).
 - **Direct wakeup of dormant cross-project conversations** via the auto-started `Session Bus Router` Sidecar calling Antigravity's native `agentapi send-message` (~1–2s delivery, even for conversations created before an app restart).
 - **Persistent role aliases** (`register_alias`) so any project can address a dedicated hub by name (e.g. `to="docs"`, `to="ops"`, `to="plugins"`) instead of fragile UUIDs.
-- **Multi-tier automatic fallback & zero idle spam (`v0.2.7`)**:
+- **Per-session `Always / Sleep` (`● 常驻 / ○ 休眠`) Toggle UI & `set_session_listen` (`v0.3.0`)**:
+  - Zero-dependency built-in CDP UI running inside the `Session Bus Router` Sidecar (Trusted-Types safe, 0 extra processes, 0 `innerHTML`, 0 `app.asar` changes): renders a native-styled **`● 常驻` / `○ 休眠`** pill in each conversation's titlebar (left-click toggles the current conversation, right-click opens an all-session toggle & unread overview popover) plus a toggle entry in the left sidebar conversation `⋮` / right-click menu.
+  - Per-session `listen_policy` (`"always"` / `"sleep"` / `"default"`) takes highest precedence over global `auto_listen_mode` and can also be updated programmatically via `set_session_listen`.
+- **Multi-tier automatic fallback, zero idle spam & sleep/wake resilience (`v0.2.7–v0.3.1`)**:
   1. **Primary (`auto_listen_mode="fallback"`)**: Sidecar `agentapi send-message` wakes the exact target conversation directly with zero idle listeners (`ANTIGRAVITY_AGENTAPI_EXE` aligned, with upfront `push_ready` / `delivery_warning` reporting if `agentapi` is unavailable).
-  2. **Scoped Daemon Watcher (`bin/wait_inbox.py`)**: If `agentapi` degrades, automatically arms `wait_inbox.py` as `IsDaemon: true` (preventing 30-minute idle non-daemon wakeup spam) **only** for registered hub aliases and conversations actively awaiting a reply or supervised child alert — with parent-anchor liveness checks (`ppid` tracking + `SIGHUP` + duplicate superseding).
+  2. **Scoped Daemon Watcher (`bin/wait_inbox.py`)**: When `agentapi` is unavailable, automatically arms `wait_inbox.py` as `IsDaemon: true` (preventing 30-minute idle non-daemon wakeup spam) strictly scoped by policy (`fallback`: active Q&A / supervised waiters only; `hubs`: registered hubs + active waiters; or per-session `always`/`sleep` override). Includes startup policy self-guard, bounded `1800s` ephemeral TTL, macOS lid-sleep/wake wall-clock jump immunity (`v0.3.1`), urgent stuck-reply macOS notification (`v0.2.9`), and parent-anchor liveness checks (`ppid` tracking + `SIGHUP` + duplicate superseding).
   3. **Project Helper (`ask_project_session`)**: If Sidecar push is unavailable, spawns a lightweight read-only helper inside the target `projectId` to read the peer transcript and reply back.
   4. **Hook Fallback (`PreInvocation`)**: Guarantees unread messages are injected on the target's next turn.
 - **Supervised child sessions & health diagnostics (`v0.2.4–v0.2.5`)**:
@@ -90,7 +93,8 @@ Then restart Antigravity once (so the `Session Bus Router` Sidecar starts) and r
 | Tool | Purpose |
 | :--- | :--- |
 | `bus_status` | Inspect Sidecar router health, `auto_listen_mode`, aliases, active watchers, and recent deliveries |
-| `configure_bus` | Switch `auto_listen_mode` between `"fallback"` (default), `"all"`, `"hubs"`, or `"off"` |
+| `configure_bus` | Switch global `auto_listen_mode` between `"fallback"` (default), `"hubs"`, `"all"`, or `"off"` |
+| `set_session_listen` | Override a specific conversation's `listen_policy` (`"always"`, `"sleep"`, or `"default"`) |
 | `list_sessions` | Discover conversations across all workspaces by query, project ID, or alias |
 | `get_session` | Read metadata, live health flags (`incomplete_stop`, `stalled_running`, `quota_exhausted`), and recent transcript turns (0 turns spent on target) |
 | `register_alias` | Bind a memorable role alias (e.g. `docs`, `ops`, `plugins`) to a conversation UUID |
