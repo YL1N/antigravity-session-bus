@@ -41,7 +41,27 @@ send_session_message(
    - Call `wait_for_reply(msg_id="<msg_id>", timeout_seconds=18)` for a fast reply.
    - If the peer takes longer, end your turn — when the peer calls `reply_message`, the Sidecar will automatically wake this conversation directly with the answer.
 
-## 3. Spawn a Clean Session on a Specific Model (`start_session`)
+## 3. Broadcast a Task to Multiple Sessions & Collect One Consolidated Report (`broadcast_message`)
+
+When assigning an update or task to multiple project conversations at once (up to 30 targets):
+
+```text
+broadcast_message(
+  from_conversation_id="<your Conversation ID>",
+  targets=["proj-a", "proj-b", "<uuid-3>"],
+  subject="Apply updated config",
+  message="Please update config.yaml and run tests.",
+  require_receipt=True,
+  timeout_minutes=30,
+  wait_delivery_seconds=5
+)
+```
+
+- **Phase 1 (~3–5s, same turn, 0 extra quota)**: Returns per-target delivery status and live `RUN_STATE_RUNNING` confirmation immediately.
+- **Zero-wake live progress**: Call `get_batch_status(batch_id="bat_...")` anytime to check `completed / running / failed / pending` counts and receipt notes without waking any target session.
+- **Phase 2 (single consolidated wake)**: Targets finish and call `ack_message(msg_id, note="Updated config.yaml; tests pass")` (even if a target forgets to call `ack_message` or replies with `expect_reply=False`, the Router captures completion or transcript/error state automatically, extending grace while targets remain `RUN_STATE_RUNNING`). Only blocking clarifying questions (`reply_message(..., expect_reply=True)`) wake the sender immediately; otherwise the Router wakes the sender **once** with a single `[Batch Report]` verification summary.
+
+## 4. Spawn a Clean Session on a Specific Model (`start_session`)
 
 Use `start_session(project_id=..., title=..., model=..., prompt=...)` to launch a brand-new, zero-history conversation in any project (runs as the default agent at standard quota billing):
 
@@ -50,7 +70,7 @@ Use `start_session(project_id=..., title=..., model=..., prompt=...)` to launch 
   - Pass `parent_conversation_id="<your Conversation ID>"` (and optional `notify_parent_on_stop=True`, `supervise_ttl_minutes=60`) to `start_session` so the `Session Bus Router` monitors the child every ~5s: if the child messages the parent, supervision closes cleanly; if the child hits a quota/API error (`quota_exhausted` / `trailing_error`), stays idle/stopped for `>= 10s` without messaging the parent (including mid-run `incomplete_stop`), or freezes in pseudo-`RUN_STATE_RUNNING` waiting for the next model turn with no transcript progress for `>= 240s` (`stalled_running`, e.g. 5-hour limit without `ERROR_MESSAGE`), the Router pushes a one-time high-priority `[Child Stop Alert]` to the parent.
   - Pair `start_session` with a bounded watchdog timer as secondary backup, and inspect `start_session` (`created`, `quota_exhausted`, `fallback_recommended`, `error`, `supervised`) and `get_session(target=<cid>, tail_messages=5)` (`run_state`, `has_assistant_reply`, `incomplete_stop`, `stalled_running`, `stalled_seconds`, `last_error`, `trailing_error`, `quota_exhausted`, `fallback_recommended`, plus `role="error"` transcript items). If quota is exhausted or the spawned session hits `incomplete_stop` / `stalled_running` / fails / idles without producing artifacts, immediately recover partial on-disk outputs and fall back to your primary workflow instead of waiting or retrying in a loop.
 
-## 4. Per-Session Listen Policy & Troubleshooting
+## 5. Status & Fallback Controls
 
-- Toggle any individual conversation between persistent listening (`"always"`), silent inbox (`"sleep"`), or global fallback (`"default"`) via the Antigravity titlebar **`● 常驻 / ○ 休眠`** pill, sidebar menu, or `set_session_listen(target="<cid or alias>", listen_policy="always" | "sleep" | "default")`.
-- Call `bus_status()` to inspect Sidecar router health, `auto_listen_mode` (default `fallback`; `hubs` keeps registered hubs listening), aliases, active watchers, and recent delivery statuses.
+- Call `bus_status()` to inspect Sidecar router health, `auto_listen_mode` (default `fallback`; `hubs` keeps registered hubs listening if `agentapi` ever degrades), `active_batches`, aliases, active watchers (normally `0` when native `agentapi` push is healthy), and recent delivery statuses.
+- Use `set_session_listen(target="<cid or alias>", policy="always" | "sleep" | "default")` if you ever need to override per-session fallback listener behavior.

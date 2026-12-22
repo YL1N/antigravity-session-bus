@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 DEFAULT_SUPERVISE_TTL_MINUTES = 60
 DEFAULT_STALLED_RUNNING_SECONDS = 240.0
 DEFAULT_EPHEMERAL_WATCHER_TIMEOUT_SECONDS = 1800.0
@@ -259,6 +259,42 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_supervised_active
             ON supervised_children (notified, expires_at);
+
+        CREATE TABLE IF NOT EXISTS batches (
+            batch_id TEXT PRIMARY KEY,
+            from_conversation_id TEXT NOT NULL,
+            from_title TEXT DEFAULT '',
+            subject TEXT DEFAULT '',
+            body TEXT NOT NULL,
+            require_receipt INTEGER DEFAULT 1,
+            notify_on_complete INTEGER DEFAULT 1,
+            timeout_seconds INTEGER DEFAULT 1800,
+            status TEXT NOT NULL DEFAULT 'active',
+            summary_msg_id TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            completed_at TEXT DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_batches_status
+            ON batches (status, created_at);
+
+        CREATE TABLE IF NOT EXISTS batch_items (
+            batch_id TEXT NOT NULL,
+            msg_id TEXT NOT NULL,
+            to_conversation_id TEXT NOT NULL,
+            to_title TEXT DEFAULT '',
+            item_status TEXT NOT NULL DEFAULT 'pending',
+            receipt_note TEXT DEFAULT '',
+            seen_running INTEGER DEFAULT 0,
+            idle_since TEXT DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (batch_id, msg_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_batch_items_msg
+            ON batch_items (msg_id);
         """
     )
     # Lightweight schema migration for existing DBs
@@ -267,6 +303,11 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sessions ADD COLUMN parent_conversation_id TEXT DEFAULT ''")
     if "listen_policy" not in cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN listen_policy TEXT DEFAULT ''")
+    mcols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    if "ack_note" not in mcols:
+        conn.execute("ALTER TABLE messages ADD COLUMN ack_note TEXT DEFAULT ''")
+    if "batch_id" not in mcols:
+        conn.execute("ALTER TABLE messages ADD COLUMN batch_id TEXT DEFAULT ''")
     wcols = {r["name"] for r in conn.execute("PRAGMA table_info(watchers)").fetchall()}
     if "ppid" not in wcols:
         conn.execute("ALTER TABLE watchers ADD COLUMN ppid INTEGER DEFAULT 0")
@@ -1773,18 +1814,27 @@ def update_supervised_child(
     run_with_db_retry(conn, _op)
 
 
+SYSTEM_ROUTER_SENDER_ID = "session-bus-router"
+DEFAULT_BATCH_TIMEOUT_MINUTES = 30
+BATCH_TERMINAL_STATUSES = {"acked", "replied", "completed_no_ack", "failed", "timed_out"}
+
+
 def format_cross_session_prompt(msg: dict) -> str:
     """Format a pushed cross-session message safely (never starts with '-')."""
-    sender_label = msg["from_title"] or msg["from_conversation_id"]
+    from_cid = msg["from_conversation_id"]
+    sender_label = msg["from_title"] or ("Session Bus Router" if from_cid == SYSTEM_ROUTER_SENDER_ID else from_cid)
     expect_reply = bool(msg["expect_reply"])
     hop = int(msg["hop_count"])
     max_hops = int(msg["max_hops"])
+    batch_id = str(msg.get("batch_id") or "").strip()
     lines = [
         f"[SESSION-BUS MESSAGE | msg_id={msg['msg_id']} | thread_id={msg['thread_id']}]",
-        f"From: {sender_label} (conversation_id: {msg['from_conversation_id']})",
+        f"From: {sender_label} (conversation_id: {from_cid})",
     ]
     if msg.get("in_reply_to"):
         lines.append(f"In-Reply-To: {msg['in_reply_to']}")
+    if batch_id:
+        lines.append(f"Batch: {batch_id} (Receipt-Aggregation: ON — Router consolidates all receipts into 1 report for sender)")
     if msg.get("subject"):
         lines.append(f"Subject: {msg['subject']}")
     lines.append(
@@ -1794,19 +1844,46 @@ def format_cross_session_prompt(msg: dict) -> str:
     lines.append(msg["body"])
     lines.append("")
     lines.append("--- Session-Bus Handling Instructions ---")
-    lines.append(
-        f"1. Mark handled if appropriate via `ack_message(msg_id={msg['msg_id']!r})`."
-    )
-    if expect_reply and hop < max_hops:
+    if from_cid == SYSTEM_ROUTER_SENDER_ID:
+        lines.append(
+            f"1. Mark handled via `ack_message(msg_id={msg['msg_id']!r})` and present this consolidated report to the user."
+        )
+        lines.append("2. Do NOT call `reply_message` to `session-bus-router`.")
+    elif batch_id:
+        lines.append(
+            f"1. Carry out the requested work locally. Once done (or if blocked), record your receipt via "
+            f"`ack_message(msg_id={msg['msg_id']!r}, note='<1-line concise summary of what you adjusted or why blocked>')`. "
+            "The Router will silently collect all receipts and wake the sender ONCE with a consolidated summary."
+        )
+        lines.append(
+            f"2. Do NOT send a courtesy/completion-only `reply_message` (use `ack_message(..., note=...)` instead). "
+            f"ONLY call `reply_message(in_reply_to={msg['msg_id']!r}, from_conversation_id='<YOUR_CONVERSATION_ID>', "
+            f"message='<your blocking question>', expect_reply=True)` if you have a genuine blocking question or ambiguity "
+            "that needs the sender's immediate answer before proceeding."
+        )
+    elif expect_reply and hop < max_hops:
+        lines.append(
+            f"1. Mark handled via `ack_message(msg_id={msg['msg_id']!r}, note='<optional 1-line summary>')`."
+        )
         lines.append(
             f"2. Reply back to the sender using `reply_message(in_reply_to={msg['msg_id']!r}, "
             f"from_conversation_id='<YOUR_CONVERSATION_ID>', message='<your concise answer>', expect_reply=False)`."
         )
     else:
         lines.append(
-            "2. No automatic reply is requested (or hop limit reached). Handle the information locally "
-            "and do NOT send a courtesy/acknowledgment-only message back."
+            f"1. Carry out the request locally and mark handled via `ack_message(msg_id={msg['msg_id']!r}, note='<optional 1-line outcome>')`."
         )
+        if hop < max_hops:
+            lines.append(
+                f"2. Do NOT send an empty courtesy/acknowledgment-only reply (e.g. 'received/OK'). "
+                f"However, if you have a genuine blocking question, ambiguity, or substantive finding the sender needs, "
+                f"you MAY call `reply_message(in_reply_to={msg['msg_id']!r}, from_conversation_id='<YOUR_CONVERSATION_ID>', "
+                f"message='<your question or update>', expect_reply=True)`."
+            )
+        else:
+            lines.append(
+                "2. Hop limit reached — handle locally and do NOT send an automatic reply back."
+            )
     lines.append("3. Never send API keys, passwords, or secrets over session-bus.")
     return "\n".join(lines)
 
@@ -1850,6 +1927,7 @@ def enqueue_message(
     in_reply_to: str = "",
     thread_id: str = "",
     hop_count: int = 0,
+    batch_id: str = "",
 ) -> dict:
     if not from_conversation_id or not from_conversation_id.strip():
         raise ValueError("from_conversation_id is required (pass your own Conversation ID).")
@@ -1913,10 +1991,13 @@ def enqueue_message(
     if count_row and count_row["cnt"] >= 12:
         raise ValueError("Rate limit exceeded: >12 messages/min between the same conversation pair.")
 
-    from_row = conn.execute(
-        "SELECT title FROM sessions WHERE conversation_id = ?", (from_conversation_id,)
-    ).fetchone()
-    from_title = from_row["title"] if from_row and from_row["title"] else ""
+    if from_conversation_id == SYSTEM_ROUTER_SENDER_ID:
+        from_title = "Session Bus Router"
+    else:
+        from_row = conn.execute(
+            "SELECT title FROM sessions WHERE conversation_id = ?", (from_conversation_id,)
+        ).fetchone()
+        from_title = from_row["title"] if from_row and from_row["title"] else ""
 
     now = utc_now_iso()
     msg_id = "msg_" + uuid.uuid4().hex[:12]
@@ -1939,9 +2020,9 @@ def enqueue_message(
                 msg_id, thread_id, in_reply_to, from_conversation_id, from_title,
                 to_conversation_id, to_title, subject, body, expect_reply,
                 hop_count, max_hops, priority, delivery_mode, idempotency_key,
-                status, created_at, updated_at
+                batch_id, status, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 msg_id,
@@ -1959,6 +2040,7 @@ def enqueue_message(
                 priority,
                 delivery_mode,
                 idempotency_key,
+                batch_id,
                 initial_status,
                 now,
                 now,
@@ -1982,3 +2064,468 @@ def enqueue_message(
             "force_spawn_helper=True for an immediate read-only cross-project answer)."
         )
     return result
+
+
+def ack_message_record(conn: sqlite3.Connection, msg_id: str, note: str = "") -> dict:
+    clean_note = str(note or "").strip()[:500]
+    if clean_note:
+        secret_hit = detect_secret(clean_note)
+        if secret_hit:
+            raise ValueError(
+                f"Blocked: ack note appears to contain sensitive credential ({secret_hit}). "
+                "Never send API keys, tokens, or passwords through session-bus."
+            )
+    now = utc_now_iso()
+
+    def _op() -> tuple[int, str]:
+        row = conn.execute("SELECT msg_id, batch_id FROM messages WHERE msg_id = ?", (msg_id,)).fetchone()
+        if not row:
+            return 0, ""
+        conn.execute(
+            "UPDATE messages SET read_at = ?, ack_note = ?, updated_at = ? WHERE msg_id = ?",
+            (now, clean_note, now, msg_id),
+        )
+        bid = str(row["batch_id"] or "").strip()
+        if bid:
+            conn.execute(
+                """
+                UPDATE batch_items
+                SET item_status = 'acked',
+                    receipt_note = CASE WHEN ? != '' THEN ? ELSE COALESCE(NULLIF(receipt_note, ''), 'Acknowledged') END,
+                    updated_at = ?
+                WHERE batch_id = ? AND msg_id = ?
+                """,
+                (clean_note, clean_note, now, bid, msg_id),
+            )
+        conn.commit()
+        return 1, bid
+
+    updated, batch_id = run_with_db_retry(conn, _op)
+    if updated == 0:
+        raise ValueError(f"Unknown msg_id: {msg_id!r}")
+    out = {"msg_id": msg_id, "read_at": now}
+    if clean_note:
+        out["note"] = clean_note
+    if batch_id:
+        out["batch_id"] = batch_id
+    return out
+
+
+def record_batch_reply_receipt(
+    conn: sqlite3.Connection, orig_msg: dict, reply_body: str, expect_reply: bool
+) -> bool:
+    """Record a reply against an active batch item.
+
+    Returns True if this reply is a completion receipt (`expect_reply=False`) for
+    an active `notify_on_complete=1` batch and should be aggregated into the
+    single batch summary rather than waking the sender immediately.
+    Blocking clarifying questions (`expect_reply=True`) always return False so
+    they wake the sender right away.
+    """
+    batch_id = str(orig_msg.get("batch_id") or "").strip()
+    if not batch_id:
+        return False
+    batch = conn.execute("SELECT * FROM batches WHERE batch_id = ?", (batch_id,)).fetchone()
+    if not batch:
+        return False
+    snippet = " ".join(str(reply_body or "").strip().split())[:300]
+    now = utc_now_iso()
+    if not expect_reply:
+        def _op() -> None:
+            conn.execute(
+                """
+                UPDATE batch_items
+                SET item_status = 'replied',
+                    receipt_note = ?,
+                    updated_at = ?
+                WHERE batch_id = ? AND msg_id = ?
+                """,
+                (snippet or "Replied", now, batch_id, orig_msg["msg_id"]),
+            )
+            conn.commit()
+
+        run_with_db_retry(conn, _op)
+        return batch["status"] == "active" and bool(batch["notify_on_complete"])
+    # Blocking clarifying question (`expect_reply=True`): keep item open (`needs_clarification`)
+    # and reset seen_running/idle_since so Router won't prematurely close it while waiting on sender.
+    if batch["status"] == "active":
+        q_note = f"Question: {snippet}" if snippet else "Asked a clarifying question"
+
+        def _op_q() -> None:
+            conn.execute(
+                """
+                UPDATE batch_items
+                SET item_status = 'needs_clarification',
+                    receipt_note = ?,
+                    seen_running = 0,
+                    idle_since = '',
+                    updated_at = ?
+                WHERE batch_id = ? AND msg_id = ?
+                """,
+                (q_note[:500], now, batch_id, orig_msg["msg_id"]),
+            )
+            conn.commit()
+
+        run_with_db_retry(conn, _op_q)
+    return False
+
+
+def create_batch_broadcast(
+    conn: sqlite3.Connection,
+    from_conversation_id: str,
+    targets: list[str],
+    message: str,
+    subject: str = "",
+    delivery_mode: str = "auto",
+    require_receipt: bool = True,
+    notify_on_complete: bool = True,
+    timeout_minutes: int = DEFAULT_BATCH_TIMEOUT_MINUTES,
+    max_hops: int = 2,
+    priority: str = "normal",
+) -> dict:
+    if not from_conversation_id or not from_conversation_id.strip():
+        raise ValueError("from_conversation_id is required (pass your own Conversation ID).")
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("targets must be a non-empty list of conversation IDs, aliases, or titles.")
+    if len(targets) > 30:
+        raise ValueError("targets supports at most 30 conversations per batch.")
+    if not message or not message.strip():
+        raise ValueError("message body cannot be empty.")
+    secret_hit = detect_secret(message) or detect_secret(subject)
+    if secret_hit:
+        raise ValueError(
+            f"Blocked: message appears to contain sensitive credential ({secret_hit}). "
+            "Never send API keys, tokens, or passwords through session-bus."
+        )
+
+    delivery_mode = delivery_mode if delivery_mode in {"auto", "push", "inbox"} else "auto"
+    timeout_min = max(1, min(int(timeout_minutes), 180))
+    timeout_sec = timeout_min * 60
+    # Passive inbox-only deliveries do not wake targets, so disable active receipt chasing by default.
+    eff_require_receipt = bool(require_receipt) and delivery_mode != "inbox"
+    eff_notify_complete = bool(notify_on_complete) and eff_require_receipt
+
+    resolved: list[tuple[str, str]] = []
+    seen_cids: set[str] = set()
+    resolution_errors: list[dict] = []
+    for raw in targets:
+        raw_str = str(raw or "").strip()
+        if not raw_str:
+            continue
+        try:
+            cid, title = resolve_target(conn, raw_str)
+        except Exception as exc:
+            resolution_errors.append({"target": raw_str, "error": str(exc)})
+            continue
+        if cid == from_conversation_id:
+            resolution_errors.append({"target": raw_str, "error": "skipped_self"})
+            continue
+        if cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+        resolved.append((cid, title))
+
+    if not resolved:
+        raise ValueError(f"No valid target conversations resolved: {resolution_errors}")
+
+    from_row = conn.execute(
+        "SELECT title FROM sessions WHERE conversation_id = ?", (from_conversation_id,)
+    ).fetchone()
+    from_title = from_row["title"] if from_row and from_row["title"] else ""
+
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expires_at = datetime.fromtimestamp(now_dt.timestamp() + timeout_sec, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    batch_id = "bat_" + uuid.uuid4().hex[:10]
+    batch_status = "active" if eff_require_receipt else "completed"
+
+    def _insert_batch() -> None:
+        conn.execute(
+            """
+            INSERT INTO batches (
+                batch_id, from_conversation_id, from_title, subject, body,
+                require_receipt, notify_on_complete, timeout_seconds, status,
+                created_at, expires_at, completed_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                batch_id,
+                from_conversation_id,
+                from_title,
+                subject,
+                message,
+                1 if eff_require_receipt else 0,
+                1 if eff_notify_complete else 0,
+                timeout_sec,
+                batch_status,
+                now,
+                expires_at,
+                "" if eff_require_receipt else now,
+                now,
+            ),
+        )
+        conn.commit()
+
+    run_with_db_retry(conn, _insert_batch)
+
+    dispatched: list[dict] = []
+    for cid, title in resolved:
+        enq = enqueue_message(
+            conn,
+            from_conversation_id=from_conversation_id,
+            to=cid,
+            message=message,
+            subject=subject,
+            expect_reply=False,
+            max_hops=max_hops,
+            priority=priority,
+            delivery_mode=delivery_mode,
+            batch_id=batch_id if eff_require_receipt else "",
+        )
+        item_init = "pending" if eff_require_receipt else ("inbox_only" if delivery_mode == "inbox" else "delivered")
+
+        def _insert_item(m_id=enq["msg_id"], t_cid=cid, t_title=title, st=item_init) -> None:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO batch_items (
+                    batch_id, msg_id, to_conversation_id, to_title,
+                    item_status, receipt_note, seen_running, idle_since, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, '', 0, '', ?)
+                """,
+                (batch_id, m_id, t_cid, t_title, st, now),
+            )
+            conn.commit()
+
+        run_with_db_retry(conn, _insert_item)
+        dispatched.append(enq)
+
+    return {
+        "batch_id": batch_id,
+        "status": batch_status,
+        "require_receipt": eff_require_receipt,
+        "notify_on_complete": eff_notify_complete,
+        "timeout_seconds": timeout_sec,
+        "expires_at": expires_at,
+        "dispatched": dispatched,
+        "resolution_errors": resolution_errors,
+    }
+
+
+def list_active_batches(conn: sqlite3.Connection) -> list[dict]:
+    rows = run_with_db_retry(
+        conn,
+        lambda: conn.execute(
+            "SELECT * FROM batches WHERE status = 'active' AND require_receipt = 1 ORDER BY created_at ASC"
+        ).fetchall(),
+    )
+    return [dict(r) for r in rows]
+
+
+def update_batch_item(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    msg_id: str,
+    *,
+    item_status: str | None = None,
+    receipt_note: str | None = None,
+    seen_running: int | None = None,
+    idle_since: str | None = None,
+) -> None:
+    sets: list[str] = []
+    params: list = []
+    if item_status is not None:
+        sets.append("item_status = ?")
+        params.append(item_status)
+    if receipt_note is not None:
+        sets.append("receipt_note = ?")
+        params.append(str(receipt_note)[:500])
+    if seen_running is not None:
+        sets.append("seen_running = ?")
+        params.append(int(seen_running))
+    if idle_since is not None:
+        sets.append("idle_since = ?")
+        params.append(idle_since)
+    if not sets:
+        return
+    sets.append("updated_at = ?")
+    params.append(utc_now_iso())
+    params.extend([batch_id, msg_id])
+    sql = f"UPDATE batch_items SET {', '.join(sets)} WHERE batch_id = ? AND msg_id = ?"
+
+    def _op() -> None:
+        conn.execute(sql, params)
+        conn.commit()
+
+    run_with_db_retry(conn, _op)
+
+
+def finalize_batch(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    status: str,
+    summary_msg_id: str = "",
+) -> None:
+    now = utc_now_iso()
+
+    def _op() -> None:
+        conn.execute(
+            """
+            UPDATE batches
+            SET status = ?,
+                summary_msg_id = CASE WHEN ? != '' THEN ? ELSE summary_msg_id END,
+                completed_at = COALESCE(NULLIF(completed_at, ''), ?),
+                updated_at = ?
+            WHERE batch_id = ?
+            """,
+            (status, summary_msg_id, summary_msg_id, now, now, batch_id),
+        )
+        conn.commit()
+
+    run_with_db_retry(conn, _op)
+
+
+def get_batch_snapshot(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    *,
+    include_live_state: bool = True,
+) -> dict:
+    batch_row = conn.execute("SELECT * FROM batches WHERE batch_id = ?", (batch_id,)).fetchone()
+    if not batch_row:
+        raise ValueError(f"Unknown batch_id: {batch_id!r}")
+    batch = dict(batch_row)
+    rows = conn.execute(
+        """
+        SELECT bi.batch_id, bi.msg_id, bi.to_conversation_id, bi.to_title,
+               bi.item_status, bi.receipt_note, bi.seen_running, bi.idle_since,
+               m.status AS msg_status, m.delivery_method, m.delivered_at,
+               m.read_at, m.ack_note, m.last_error,
+               s.run_state AS cached_run_state, s.title AS session_title
+        FROM batch_items bi
+        LEFT JOIN messages m ON m.msg_id = bi.msg_id
+        LEFT JOIN sessions s ON s.conversation_id = bi.to_conversation_id
+        WHERE bi.batch_id = ?
+        ORDER BY bi.rowid ASC
+        """,
+        (batch_id,),
+    ).fetchall()
+
+    items: list[dict] = []
+    counts = {
+        "total": 0,
+        "delivered": 0,
+        "running": 0,
+        "completed": 0,
+        "acked": 0,
+        "replied": 0,
+        "completed_no_ack": 0,
+        "failed": 0,
+        "timed_out": 0,
+        "pending": 0,
+    }
+    can_live = include_live_state and ls_api_available()
+    for r in rows:
+        d = dict(r)
+        cid = d["to_conversation_id"]
+        title = d["session_title"] or d["to_title"] or cid[:8]
+        msg_status = d["msg_status"] or ""
+        item_status = d["item_status"] or "pending"
+        receipt_note = d["receipt_note"] or d["ack_note"] or ""
+        run_state = d["cached_run_state"] or ""
+
+        if can_live and item_status not in BATCH_TERMINAL_STATUSES:
+            live = call_conversation_service("GetConversation", {"conversationId": cid}, timeout=2.0)
+            if isinstance(live, dict):
+                run_state = str((live.get("state") or {}).get("runState") or run_state)
+
+        # Reflect live delivery / ack state even before Router's next 5s tick
+        if d["read_at"] and item_status not in ("acked", "replied", "needs_clarification"):
+            item_status = "acked"
+            receipt_note = receipt_note or "Acknowledged"
+        elif item_status == "pending" and msg_status in ("pushed", "delivered_watcher", "delivered_hook"):
+            item_status = "running" if run_state == "RUN_STATE_RUNNING" else "delivered"
+        elif item_status == "delivered" and run_state == "RUN_STATE_RUNNING":
+            item_status = "running"
+
+        is_delivered = msg_status in ("pushed", "delivered_watcher", "delivered_hook") or item_status in (
+            "delivered", "running", "acked", "replied", "completed_no_ack"
+        )
+        counts["total"] += 1
+        if is_delivered:
+            counts["delivered"] += 1
+        if item_status == "running" or (run_state == "RUN_STATE_RUNNING" and item_status not in BATCH_TERMINAL_STATUSES):
+            counts["running"] += 1
+        if item_status in ("acked", "replied", "completed_no_ack"):
+            counts["completed"] += 1
+            counts[item_status] += 1
+        elif item_status == "failed":
+            counts["failed"] += 1
+        elif item_status == "timed_out":
+            counts["timed_out"] += 1
+        else:
+            counts["pending"] += 1
+
+        items.append(
+            {
+                "msg_id": d["msg_id"],
+                "target_conversation_id": cid,
+                "target_title": title,
+                "delivery_status": msg_status,
+                "delivery_method": d["delivery_method"] or "",
+                "delivered_at": d["delivered_at"] or "",
+                "run_state": run_state,
+                "item_status": item_status,
+                "receipt_note": receipt_note,
+                "last_error": d["last_error"] or "",
+            }
+        )
+
+    return {
+        "batch_id": batch["batch_id"],
+        "from_conversation_id": batch["from_conversation_id"],
+        "subject": batch["subject"],
+        "status": batch["status"],
+        "require_receipt": bool(batch["require_receipt"]),
+        "notify_on_complete": bool(batch["notify_on_complete"]),
+        "timeout_seconds": int(batch["timeout_seconds"]),
+        "created_at": batch["created_at"],
+        "expires_at": batch["expires_at"],
+        "completed_at": batch["completed_at"],
+        "summary_msg_id": batch["summary_msg_id"],
+        "counts": counts,
+        "items": items,
+    }
+
+
+def format_batch_summary_body(snapshot: dict) -> str:
+    """Render a compact, scannable consolidated verification report for the sender."""
+    counts = snapshot["counts"]
+    total = counts["total"]
+    done = counts["completed"]
+    failed = counts["failed"]
+    timed_out = counts["timed_out"]
+    subj = snapshot.get("subject") or snapshot["batch_id"]
+    header = (
+        f"Batch `{snapshot['batch_id']}` ({subj}) finished with status `{snapshot['status']}`: "
+        f"{done}/{total} completed, {failed} failed, {timed_out} timed out."
+    )
+    icon_map = {
+        "acked": "✅",
+        "replied": "✅",
+        "completed_no_ack": "☑️",
+        "failed": "❌",
+        "timed_out": "⏳",
+    }
+    lines = [header, ""]
+    for it in snapshot["items"]:
+        st = it["item_status"]
+        icon = icon_map.get(st, "•")
+        title = it["target_title"]
+        short_id = it["target_conversation_id"][:8]
+        detail = it["receipt_note"] or it["last_error"] or it["delivery_status"] or st
+        lines.append(f"- {icon} **{title}** (`{short_id}`) — `{st}`: {detail}")
+    return "\n".join(lines)

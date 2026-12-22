@@ -810,16 +810,8 @@ class SessionBusTests(unittest.TestCase):
         self.assertEqual(proc_claim.returncode, 0)
         self.assertIn("Need your quick check", proc_claim.stdout)
 
-    def test_v030_per_session_listen_policy_override_ui_bridge_and_live_sleep_exit(self) -> None:
-        import cdp_ui
-
-        # 1) Trusted-Types safety & script assembly
-        script = cdp_ui.build_injected_script()
-        self.assertNotIn("innerHTML", script)
-        self.assertIn("__agySessionBusBridge", script)
-        self.assertIn("0.3.1", script)
-
-        # 2) Per-session override beats global mode in both directions
+    def test_v030_per_session_listen_policy_override_and_live_sleep_exit(self) -> None:
+        # 1) Per-session override beats global mode in both directions
         bus_mcp.handle_tool("register_alias", {"alias": "hub-main", "conversation_id": CID_B, "description": "Hub"})
         bus_mcp.handle_tool("configure_bus", {"auto_listen_mode": "hubs"})
 
@@ -853,17 +845,7 @@ class SessionBusTests(unittest.TestCase):
         )
         self.assertEqual(hook_b, {})
 
-        # 3) UI bridge toggle_session flips sleep <-> always cleanly
-        t1 = cdp_ui.dispatch_bridge_action("toggle_session", {"conversationId": CID_B, "activeConversationId": CID_B})
-        self.assertTrue(t1["ok"])
-        self.assertEqual(t1["state"]["effective_mode"], "always")
-        self.assertEqual(t1["overview"]["current"]["effective_mode"], "always")
-
-        t2 = cdp_ui.dispatch_bridge_action("toggle_session", {"conversationId": CID_B, "activeConversationId": CID_B})
-        self.assertTrue(t2["ok"])
-        self.assertEqual(t2["state"]["effective_mode"], "sleep")
-
-        # 4) Live wait_inbox.py exits within ~2.5s when user flips pinned -> sleep!
+        # 2) Live wait_inbox.py exits within ~2.5s when user flips pinned -> sleep!
         wait_script = str(PLUGIN_ROOT / "bin" / "wait_inbox.py")
         env = dict(os.environ, SESSION_BUS_DATA_DIR=self._tmp.name)
         proc = subprocess.Popen(
@@ -913,6 +895,376 @@ class SessionBusTests(unittest.TestCase):
             self.assertEqual(bus_core.get_active_watchers(conn, CID_A), [])
         finally:
             conn.close()
+
+    def test_v040_batch_broadcast_receipts_and_single_consolidated_summary(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        # Seed healthy router so push_ready=True
+        conn = bus_core.connect_db()
+        try:
+            bus_router.update_heartbeat(conn, bus_core.utc_now_iso(), "/bin/echo", "", 0, 0, clear_error=True)
+        finally:
+            conn.close()
+
+        # Broadcast to 3 targets (plus self, which must be skipped cleanly)
+        res = bus_mcp.handle_tool(
+            "broadcast_message",
+            {
+                "from_conversation_id": CID_A,
+                "targets": [CID_B, CID_C, CID_D, CID_A],
+                "subject": "Roll out v2 API",
+                "message": "Please migrate endpoints to /v2 and verify tests.",
+                "require_receipt": True,
+                "notify_on_complete": True,
+                "timeout_minutes": 30,
+                "wait_delivery_seconds": 0,
+            },
+        )
+        batch_id = res["batch_id"]
+        self.assertEqual(res["status"], "active")
+        self.assertEqual(res["counts"]["total"], 3)
+        self.assertEqual(len(res["resolution_errors"]), 1)
+        self.assertEqual(res["resolution_errors"][0]["error"], "skipped_self")
+
+        msg_by_cid = {it["target_conversation_id"]: it["msg_id"] for it in res["items"]}
+
+        # Simulate Router having pushed all 3 messages
+        t0 = datetime.now(timezone.utc)
+        t0_iso = t0.strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = bus_core.connect_db()
+        try:
+            for mid in msg_by_cid.values():
+                conn.execute(
+                    "UPDATE messages SET status='pushed', delivery_method='agentapi_push', delivered_at=? WHERE msg_id=?",
+                    (t0_iso, mid),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Target B finishes and calls ack_message(note=...)
+        ack_b = bus_mcp.handle_tool(
+            "ack_message",
+            {"msg_id": msg_by_cid[CID_B], "note": "Migrated routes.py to /v2; 12/12 tests pass."},
+        )
+        self.assertEqual(ack_b["batch_id"], batch_id)
+        self.assertIn("routes.py", ack_b["note"])
+
+        # Target C finishes and calls reply_message(..., expect_reply=False) -> MUST be aggregated, NOT queued as wake!
+        rep_c = bus_mcp.handle_tool(
+            "reply_message",
+            {
+                "in_reply_to": msg_by_cid[CID_C],
+                "from_conversation_id": CID_C,
+                "message": "Updated client.py to /v2 and ran pytest.",
+                "expect_reply": False,
+            },
+        )
+        self.assertEqual(rep_c["status"], "inbox_only")
+        self.assertEqual(rep_c["aggregated_into_batch"], batch_id)
+        self.assertTrue(rep_c["read_at"], "Aggregated batch reply must be pre-marked read so sender is not woken")
+
+        # Mid-flight status check (0 wakes) -> 2 completed, 1 pending
+        mid_snap = bus_mcp.handle_tool("get_batch_status", {"batch_id": batch_id})
+        self.assertEqual(mid_snap["counts"]["completed"], 2)
+        self.assertEqual(mid_snap["counts"]["pending"], 1)
+
+        # Target D runs and finishes WITHOUT calling ack_message -> Router captures completed_no_ack after 10s grace
+        state_d = {"runState": "RUN_STATE_RUNNING"}
+        health_d = {
+            "exists": True,
+            "step_count_tail": 2,
+            "has_assistant_reply": True,
+            "last_meaningful_clean_assistant": True,
+            "last_step_at": (t0 + timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "last_error_at": "",
+            "last_error": "",
+            "trailing_error": False,
+            "quota_exhausted": False,
+            "last_meaningful_type": "PLANNER_RESPONSE",
+            "last_meaningful_status": "DONE",
+        }
+        conn = bus_core.connect_db()
+        try:
+            # Tick 1: D is RUNNING -> batch stays active
+            self.assertEqual(
+                bus_router.process_active_batches(
+                    conn,
+                    now_dt=t0 + timedelta(seconds=3),
+                    get_conv_fn=lambda cid: {"state": state_d} if cid == CID_D else {"state": {"runState": "RUN_STATE_IDLE"}},
+                    inspect_fn=lambda cid: health_d,
+                    read_tail_fn=lambda cid, tail_messages=4: [{"role": "assistant", "text": "Done switching D to /v2."}],
+                ),
+                0,
+            )
+            # Tick 2: D transitions to IDLE -> starts 10s grace window, still not finalized
+            state_d["runState"] = "RUN_STATE_IDLE"
+            self.assertEqual(
+                bus_router.process_active_batches(
+                    conn,
+                    now_dt=t0 + timedelta(seconds=8),
+                    get_conv_fn=lambda cid: {"state": state_d},
+                    inspect_fn=lambda cid: health_d,
+                    read_tail_fn=lambda cid, tail_messages=4: [{"role": "assistant", "text": "Done switching D to /v2."}],
+                ),
+                0,
+            )
+            # Tick 3: After 10s idle grace -> D closes as completed_no_ack and batch finalizes with ONE summary!
+            self.assertEqual(
+                bus_router.process_active_batches(
+                    conn,
+                    now_dt=t0 + timedelta(seconds=20),
+                    get_conv_fn=lambda cid: {"state": state_d},
+                    inspect_fn=lambda cid: health_d,
+                    read_tail_fn=lambda cid, tail_messages=4: [{"role": "assistant", "text": "Done switching D to /v2."}],
+                ),
+                1,
+            )
+            # Tick 4: Idempotent (0 additional summaries)
+            self.assertEqual(bus_router.process_active_batches(conn, now_dt=t0 + timedelta(seconds=30)), 0)
+
+            # Verify sender CID_A received EXACTLY ONE queued wakeup message: the [Batch Report]!
+            wakes = conn.execute(
+                "SELECT * FROM messages WHERE to_conversation_id = ? AND status != 'inbox_only'",
+                (CID_A,),
+            ).fetchall()
+            self.assertEqual(len(wakes), 1)
+            summary_msg = dict(wakes[0])
+            self.assertEqual(summary_msg["from_conversation_id"], bus_core.SYSTEM_ROUTER_SENDER_ID)
+            self.assertIn("[Batch Report]", summary_msg["subject"])
+            self.assertIn("3/3 done", summary_msg["subject"])
+            self.assertIn("routes.py", summary_msg["body"])
+            self.assertIn("client.py", summary_msg["body"])
+            self.assertIn("Done switching D to /v2.", summary_msg["body"])
+            self.assertIn("completed_no_ack", summary_msg["body"])
+        finally:
+            conn.close()
+
+        final_snap = bus_mcp.handle_tool("get_batch_status", {"batch_id": batch_id})
+        self.assertEqual(final_snap["status"], "completed")
+        self.assertEqual(final_snap["counts"]["completed"], 3)
+        self.assertEqual(final_snap["counts"]["acked"], 1)
+        self.assertEqual(final_snap["counts"]["replied"], 1)
+        self.assertEqual(final_snap["counts"]["completed_no_ack"], 1)
+
+    def test_v040_batch_blocking_question_wakes_immediately_and_long_running_extends_timeout(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        conn = bus_core.connect_db()
+        try:
+            bus_router.update_heartbeat(conn, bus_core.utc_now_iso(), "/bin/echo", "", 0, 0, clear_error=True)
+        finally:
+            conn.close()
+
+        res = bus_mcp.handle_tool(
+            "broadcast_message",
+            {
+                "from_conversation_id": CID_A,
+                "targets": [CID_B, CID_C],
+                "subject": "Long migration",
+                "message": "Run full migration suite.",
+                "timeout_minutes": 1,
+                "wait_delivery_seconds": 0,
+            },
+        )
+        batch_id = res["batch_id"]
+        msg_by_cid = {it["target_conversation_id"]: it["msg_id"] for it in res["items"]}
+
+        t0 = datetime.now(timezone.utc)
+        t0_iso = t0.strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn = bus_core.connect_db()
+        try:
+            for mid in msg_by_cid.values():
+                conn.execute(
+                    "UPDATE messages SET status='pushed', delivery_method='agentapi_push', delivered_at=? WHERE msg_id=?",
+                    (t0_iso, mid),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Target B asks a blocking clarifying question (expect_reply=True) -> MUST wake CID_A immediately!
+        q_res = bus_mcp.handle_tool(
+            "reply_message",
+            {
+                "in_reply_to": msg_by_cid[CID_B],
+                "from_conversation_id": CID_B,
+                "message": "Should we drop legacy columns or keep them nullable?",
+                "expect_reply": True,
+            },
+        )
+        self.assertEqual(q_res["status"], "queued", "Blocking question must wake sender immediately")
+        self.assertNotIn("aggregated_into_batch", q_res)
+
+        snap_q = bus_mcp.handle_tool("get_batch_status", {"batch_id": batch_id})
+        item_b = [it for it in snap_q["items"] if it["target_conversation_id"] == CID_B][0]
+        self.assertEqual(item_b["item_status"], "needs_clarification")
+
+        # While B sits IDLE waiting for sender's answer and C is actively RUNNING past 1-minute timeout,
+        # Router must NOT prematurely mark B as completed_no_ack and must NOT prematurely time out C!
+        idle_health = {
+            "exists": True,
+            "step_count_tail": 1,
+            "has_assistant_reply": True,
+            "last_meaningful_clean_assistant": True,
+            "last_step_at": (t0 - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "last_error_at": "",
+            "last_error": "",
+            "trailing_error": False,
+            "quota_exhausted": False,
+            "last_meaningful_type": "TOOL_CALL",
+            "last_meaningful_status": "RUNNING",
+        }
+        conn = bus_core.connect_db()
+        try:
+            # At +90s (past 60s timeout_minutes=1), C is still RUN_STATE_RUNNING -> grace extended!
+            self.assertEqual(
+                bus_router.process_active_batches(
+                    conn,
+                    now_dt=t0 + timedelta(seconds=90),
+                    get_conv_fn=lambda cid: {"state": {"runState": "RUN_STATE_RUNNING" if cid == CID_C else "RUN_STATE_IDLE"}},
+                    inspect_fn=lambda cid: idle_health,
+                ),
+                0,
+            )
+            # Confirm B is STILL needs_clarification (not auto-closed!)
+            snap_90 = bus_core.get_batch_snapshot(conn, batch_id, include_live_state=False)
+            b_90 = [it for it in snap_90["items"] if it["target_conversation_id"] == CID_B][0]
+            c_90 = [it for it in snap_90["items"] if it["target_conversation_id"] == CID_C][0]
+            self.assertEqual(b_90["item_status"], "needs_clarification")
+            self.assertEqual(c_90["item_status"], "running")
+
+            # Now B gets its answer and explicitly acks
+            bus_core.ack_message_record(conn, msg_by_cid[CID_B], note="Kept legacy columns nullable; migration passed.")
+            # At +2000s (past hard cap max(2*60, 60+1800) = 1860s), C finally times out cleanly
+            self.assertEqual(
+                bus_router.process_active_batches(
+                    conn,
+                    now_dt=t0 + timedelta(seconds=2000),
+                    get_conv_fn=lambda cid: {"state": {"runState": "RUN_STATE_RUNNING" if cid == CID_C else "RUN_STATE_IDLE"}},
+                    inspect_fn=lambda cid: idle_health,
+                ),
+                1,
+            )
+            snap_end = bus_core.get_batch_snapshot(conn, batch_id, include_live_state=False)
+            self.assertEqual(snap_end["status"], "timed_out")
+            self.assertEqual(snap_end["counts"]["completed"], 1)
+            self.assertEqual(snap_end["counts"]["timed_out"], 1)
+        finally:
+            conn.close()
+
+    def test_v040_startup_health_probe_clears_stale_error_and_ack_secret_blocker(self) -> None:
+        # 1) Startup agentapi probe succeeds with /bin/echo and clears stale rc=-9
+        ok, err = bus_router.probe_agentapi_health(["/bin/echo"])
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+
+        bad_ok, bad_err = bus_router.probe_agentapi_health([])
+        self.assertFalse(bad_ok)
+        self.assertIn("not found", bad_err)
+
+        conn = bus_core.connect_db()
+        try:
+            bus_router.update_heartbeat(conn, bus_core.utc_now_iso(), "/bin/echo", "rc=-9 stale", 0, 1, clear_error=False)
+            self.assertFalse(bus_core.router_push_ready(conn))
+            bus_router.update_heartbeat(conn, bus_core.utc_now_iso(), "/bin/echo", "", 0, 0, clear_error=True)
+            self.assertTrue(bus_core.router_push_ready(conn))
+        finally:
+            conn.close()
+
+        # 2) ack_message blocks secrets inside note
+        sent = bus_mcp.handle_tool(
+            "send_session_message",
+            {
+                "from_conversation_id": CID_A,
+                "to": CID_B,
+                "subject": "Check config",
+                "message": "Please inspect config.",
+                "expect_reply": False,
+            },
+        )
+        with self.assertRaises(ValueError):
+            bus_mcp.handle_tool(
+                "ack_message",
+                {"msg_id": sent["msg_id"], "note": "Used key sk-proj-abcdefghijklmnopqrstuvwxyz123456"},
+            )
+
+        # 3) Prompt instructions reflect human-like clarifying questions & batch ack notes
+        normal_prompt = bus_core.format_cross_session_prompt(sent)
+        self.assertIn("genuine blocking question", normal_prompt)
+        self.assertIn("empty courtesy/acknowledgment-only reply", normal_prompt)
+
+        batch_msg = dict(sent, batch_id="bat_1234567890")
+        batch_prompt = bus_core.format_cross_session_prompt(batch_msg)
+        self.assertIn("Batch: bat_1234567890", batch_prompt)
+        self.assertIn("ack_message", batch_prompt)
+
+        router_msg = dict(sent, from_conversation_id=bus_core.SYSTEM_ROUTER_SENDER_ID)
+        router_prompt = bus_core.format_cross_session_prompt(router_msg)
+        self.assertIn("Do NOT call `reply_message` to `session-bus-router`", router_prompt)
+
+    def test_v040_schema_migration_from_v4_database(self) -> None:
+        import sqlite3
+
+        legacy_dir = tempfile.TemporaryDirectory()
+        old_env = os.environ.get("SESSION_BUS_DATA_DIR")
+        try:
+            os.environ["SESSION_BUS_DATA_DIR"] = legacy_dir.name
+            db_path = Path(legacy_dir.name) / "bus.sqlite"
+            raw = sqlite3.connect(str(db_path))
+            raw.executescript(
+                """
+                CREATE TABLE messages (
+                    msg_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL,
+                    in_reply_to TEXT DEFAULT '',
+                    from_conversation_id TEXT NOT NULL,
+                    from_title TEXT DEFAULT '',
+                    to_conversation_id TEXT NOT NULL,
+                    to_title TEXT DEFAULT '',
+                    subject TEXT DEFAULT '',
+                    body TEXT NOT NULL,
+                    expect_reply INTEGER DEFAULT 0,
+                    hop_count INTEGER DEFAULT 0,
+                    max_hops INTEGER DEFAULT 2,
+                    priority TEXT DEFAULT 'normal',
+                    delivery_mode TEXT DEFAULT 'auto',
+                    idempotency_key TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    delivery_method TEXT DEFAULT '',
+                    delivery_attempts INTEGER DEFAULT 0,
+                    last_error TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    delivered_at TEXT DEFAULT '',
+                    read_at TEXT DEFAULT ''
+                );
+                PRAGMA user_version=4;
+                """
+            )
+            raw.commit()
+            raw.close()
+
+            bus_core._INITIALIZED_DB_PATHS.discard(str(db_path.resolve()))
+            conn = bus_core.connect_db()
+            try:
+                ver = conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(ver, bus_core.CURRENT_SCHEMA_VERSION)
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+                self.assertIn("ack_note", cols)
+                self.assertIn("batch_id", cols)
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertIn("batches", tables)
+                self.assertIn("batch_items", tables)
+                self.assertEqual(bus_core.list_active_batches(conn), [])
+            finally:
+                conn.close()
+        finally:
+            if old_env is None:
+                os.environ.pop("SESSION_BUS_DATA_DIR", None)
+            else:
+                os.environ["SESSION_BUS_DATA_DIR"] = old_env
+            legacy_dir.cleanup()
 
 
 if __name__ == "__main__":

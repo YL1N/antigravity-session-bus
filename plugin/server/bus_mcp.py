@@ -172,14 +172,101 @@ TOOLS = [
     },
     {
         "name": "ack_message",
-        "description": "Mark a cross-session message as read/handled.",
+        "description": (
+            "Mark a cross-session message as read/handled, optionally attaching a concise 1-line "
+            "receipt note (used by batch broadcasts so the Router can aggregate all completions "
+            "into a single summary for the sender)."
+        ),
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "msg_id": {"type": "string", "minLength": 1},
+                "note": {
+                    "type": "string",
+                    "default": "",
+                    "maxLength": 500,
+                    "description": "Optional concise 1-line outcome/receipt summary (no secrets).",
+                },
             },
             "required": ["msg_id"],
+        },
+    },
+    {
+        "name": "broadcast_message",
+        "description": (
+            "Dispatch one task or update to multiple target conversations at once with two-phase verification: "
+            "(1) waits briefly (default 5s) to return immediate delivery/wake status for every target, and "
+            "(2) when require_receipt=True, the Router silently collects all completion receipts in the background "
+            "(0 extra sender tokens) and wakes the sender ONCE with a single consolidated verification report "
+            "once all targets finish (or timeout). Targets with blocking questions can still reply immediately."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "from_conversation_id": {
+                    "type": "string",
+                    "description": "Your own Conversation ID (from <user_information>).",
+                },
+                "targets": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "minItems": 1,
+                    "maxItems": 30,
+                    "description": "List of target conversation UUIDs, aliases, or unambiguous titles.",
+                },
+                "message": {"type": "string", "minLength": 1},
+                "subject": {"type": "string", "default": ""},
+                "delivery_mode": {
+                    "type": "string",
+                    "enum": ["auto", "push", "inbox"],
+                    "default": "auto",
+                    "description": "'auto': wake targets via native agentapi push; 'inbox': passive mailbox only (no wake).",
+                },
+                "require_receipt": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Track every target's completion and send ONE aggregated summary report when all finish.",
+                },
+                "notify_on_complete": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Push the single consolidated summary back to sender when batch completes (default true).",
+                },
+                "timeout_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 180,
+                    "default": 30,
+                    "description": "Completion timeout in minutes (auto-extends while any target is actively RUNNING).",
+                },
+                "wait_delivery_seconds": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 15,
+                    "default": 5,
+                    "description": "Phase-1 seconds to wait for Router delivery confirmation before returning.",
+                },
+                "priority": {"type": "string", "enum": ["low", "normal", "high"], "default": "normal"},
+            },
+            "required": ["from_conversation_id", "targets", "message"],
+        },
+    },
+    {
+        "name": "get_batch_status",
+        "description": (
+            "Zero-wake progress check for a batch created by broadcast_message: shows which targets "
+            "received the message, which are currently RUNNING, which finished (with 1-line receipts), "
+            "and whether any failed or timed out."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "batch_id": {"type": "string", "minLength": 1},
+            },
+            "required": ["batch_id"],
         },
     },
     {
@@ -349,6 +436,7 @@ def handle_tool(name: str, args: dict) -> dict:
                 "mcp_has_ls_api": bus_core.ls_api_available(),
                 "router": bus_core.get_router_health(conn),
                 "active_watchers": bus_core.get_active_watchers(conn),
+                "active_batches": len(bus_core.list_active_batches(conn)),
                 "supervised_children_active": len(bus_core.list_active_supervised_children(conn)),
                 "message_counts": counts,
                 "aliases": aliases,
@@ -478,24 +566,43 @@ def handle_tool(name: str, args: dict) -> dict:
             ).fetchone()
             if not orig:
                 raise ValueError(f"Unknown in_reply_to msg_id: {args['in_reply_to']!r}")
+            orig_dict = dict(orig)
+            expect_reply_flag = bool(args.get("expect_reply", False))
             now = bus_core.utc_now_iso()
             conn.execute(
                 "UPDATE messages SET read_at = COALESCE(NULLIF(read_at,''), ?), updated_at = ? WHERE msg_id = ?",
-                (now, now, orig["msg_id"]),
+                (now, now, orig_dict["msg_id"]),
             )
             conn.commit()
-            return bus_core.enqueue_message(
+            aggregated = bus_core.record_batch_reply_receipt(
+                conn, orig_dict, args["message"], expect_reply_flag
+            )
+            res = bus_core.enqueue_message(
                 conn,
                 from_conversation_id=args["from_conversation_id"],
-                to=orig["from_conversation_id"],
+                to=orig_dict["from_conversation_id"],
                 message=args["message"],
-                subject=f"Re: {orig['subject']}" if orig["subject"] else "",
-                expect_reply=bool(args.get("expect_reply", False)),
-                max_hops=int(orig["max_hops"]),
-                in_reply_to=orig["msg_id"],
-                thread_id=orig["thread_id"],
-                hop_count=int(orig["hop_count"]) + 1,
+                subject=f"Re: {orig_dict['subject']}" if orig_dict["subject"] else "",
+                expect_reply=expect_reply_flag,
+                max_hops=int(orig_dict["max_hops"]),
+                delivery_mode="inbox" if aggregated else "auto",
+                in_reply_to=orig_dict["msg_id"],
+                thread_id=orig_dict["thread_id"],
+                hop_count=int(orig_dict["hop_count"]) + 1,
             )
+            if aggregated:
+                conn.execute(
+                    "UPDATE messages SET read_at = ?, updated_at = ? WHERE msg_id = ?",
+                    (now, now, res["msg_id"]),
+                )
+                conn.commit()
+                res["read_at"] = now
+                res["aggregated_into_batch"] = orig_dict.get("batch_id", "")
+                res["note"] = (
+                    "Completion reply recorded in batch receipt ledger; Router will deliver one "
+                    "consolidated summary to the sender when all batch targets finish."
+                )
+            return res
 
         if name == "check_inbox":
             cid, _ = bus_core.resolve_target(conn, args["conversation_id"])
@@ -518,15 +625,59 @@ def handle_tool(name: str, args: dict) -> dict:
             return {"conversation_id": cid, "count": len(rows), "messages": [dict(r) for r in rows]}
 
         if name == "ack_message":
-            now = bus_core.utc_now_iso()
-            cur = conn.execute(
-                "UPDATE messages SET read_at = ?, updated_at = ? WHERE msg_id = ?",
-                (now, now, args["msg_id"]),
+            return bus_core.ack_message_record(
+                conn,
+                msg_id=args["msg_id"],
+                note=str(args.get("note") or ""),
             )
-            conn.commit()
-            if cur.rowcount == 0:
-                raise ValueError(f"Unknown msg_id: {args['msg_id']!r}")
-            return {"msg_id": args["msg_id"], "read_at": now}
+
+        if name == "broadcast_message":
+            created = bus_core.create_batch_broadcast(
+                conn,
+                from_conversation_id=args["from_conversation_id"],
+                targets=list(args["targets"]),
+                message=args["message"],
+                subject=args.get("subject", ""),
+                delivery_mode=args.get("delivery_mode", "auto"),
+                require_receipt=bool(args.get("require_receipt", True)),
+                notify_on_complete=bool(args.get("notify_on_complete", True)),
+                timeout_minutes=int(args.get("timeout_minutes", bus_core.DEFAULT_BATCH_TIMEOUT_MINUTES)),
+                priority=args.get("priority", "normal"),
+            )
+            batch_id = created["batch_id"]
+            wait_s = max(0.0, min(15.0, float(args.get("wait_delivery_seconds", 5.0))))
+            if wait_s > 0 and args.get("delivery_mode", "auto") != "inbox":
+                deadline = time.monotonic() + wait_s
+                while time.monotonic() < deadline:
+                    snap = bus_core.get_batch_snapshot(conn, batch_id, include_live_state=False)
+                    if all(
+                        it["delivery_status"] not in ("queued", "queued_watcher")
+                        for it in snap["items"]
+                    ):
+                        break
+                    time.sleep(0.35)
+            snap = bus_core.get_batch_snapshot(conn, batch_id, include_live_state=True)
+            snap["resolution_errors"] = created["resolution_errors"]
+            snap["router"] = bus_core.get_router_health(conn)
+            c = snap["counts"]
+            if snap["require_receipt"]:
+                snap["hint"] = (
+                    f"Phase-1 delivery check: {c['delivered']}/{c['total']} delivered "
+                    f"({c['running']} currently RUNNING, {c['completed']} already completed, {c['failed']} failed). "
+                    f"Router is collecting receipts silently in the background and will wake this session ONCE "
+                    f"with a consolidated report when all targets finish (call get_batch_status({batch_id!r}) anytime "
+                    f"for zero-wake live progress)."
+                )
+            else:
+                snap["hint"] = (
+                    f"Dispatched to {c['total']} targets ({c['delivered']} delivered). Receipt aggregation disabled."
+                )
+            return snap
+
+        if name == "get_batch_status":
+            snap = bus_core.get_batch_snapshot(conn, args["batch_id"], include_live_state=True)
+            snap["router"] = bus_core.get_router_health(conn)
+            return snap
 
         if name == "wait_for_reply":
             msg_id = args["msg_id"]
@@ -769,7 +920,7 @@ def serve() -> None:
                 result = {
                     "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "session-bus", "version": "0.2.0"},
+                    "serverInfo": {"name": "session-bus", "version": "0.4.0"},
                 }
             elif method == "ping":
                 result = {}

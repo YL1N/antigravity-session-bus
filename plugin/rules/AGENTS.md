@@ -11,10 +11,18 @@ You can bind persistent role aliases (for example `ops`, `docs`, `plugins`, or `
 
 ## How Cross-Project Direct Wakeup Works
 
-- The `Session Bus Router` Sidecar starts automatically with Antigravity and directly wakes **any existing conversation in any project** via `agentapi send-message` within ~1–2 seconds—no per-conversation background listener or manual setup is required while `agentapi` is healthy (`auto_listen_mode="fallback"`).
-- Always pass your own `Conversation ID` (from `<user_information>`) as `from_conversation_id` when calling `send_session_message`, `reply_message`, or `ask_project_session`.
+- The `Session Bus Router` Sidecar starts automatically with Antigravity and directly wakes **any existing conversation in any project** via native `agentapi send-message` within ~1–2 seconds—with **zero idle background listeners** and **zero CDP UI injection**.
+- Always pass your own `Conversation ID` (from `<user_information>`) as `from_conversation_id` when calling `send_session_message`, `broadcast_message`, `reply_message`, or `ask_project_session`.
 - Call `list_sessions(query=...)` to locate another project's conversation by title, workspace path, alias, or UUID.
-- Use `set_session_listen(target=..., listen_policy="always" | "sleep" | "default")` (or the titlebar `● 常驻 / ○ 休眠` toggle pill) to control whether a specific conversation stays persistently listening when `agentapi` falls back to `wait_inbox.py`.
+- For passive FYI notes that should wait in the target's inbox without waking it immediately, pass `delivery_mode="inbox"`.
+
+## Broadcasting Tasks to Multiple Sessions (`broadcast_message`)
+
+When notifying or assigning work to multiple project conversations at once (e.g. rolling out a shared change to 5–10 projects):
+
+1. Call `broadcast_message(from_conversation_id=<your_id>, targets=[...], subject=..., message=..., require_receipt=True)` instead of calling `send_session_message(..., expect_reply=True)` in a loop.
+2. **Phase 1 (~3–5s delivery check, 0 extra turns)**: `broadcast_message` immediately returns per-target delivery and live `RUN_STATE_RUNNING` confirmation so you know right away who received the message and started working.
+3. **Phase 2 (single consolidated completion wake)**: The pure-Python Router tracks all targets silently (even across 15–30+ minute tasks, extending grace while targets remain `RUN_STATE_RUNNING`) and wakes you **only ONCE** with a `[Batch Report]` table once every target finishes, fails, or times out. Call `get_batch_status(batch_id=...)` anytime for zero-wake live progress.
 
 ## Asking Another Project's Conversation a Question Mid-Task
 
@@ -27,9 +35,11 @@ You can bind persistent role aliases (for example `ops`, `docs`, `plugins`, or `
 
 ## Handling Incoming `[SESSION-BUS MESSAGE ...]`
 
-- Call `ack_message(msg_id)` once handled.
-- If `Expect-Reply: YES` and `Hop < Max-Hops`, answer concisely via `reply_message(in_reply_to=msg_id, from_conversation_id=<your_id>, message=..., expect_reply=False)`.
-- If `Expect-Reply: NO`, handle locally and do NOT send an acknowledgment-only reply (prevents ping-pong loops).
+- **Normal / task messages**: Do the requested work, then call `ack_message(msg_id, note="<brief summary of what you did>")`.
+  - If `Expect-Reply: YES` and `Hop < Max-Hops`, answer concisely via `reply_message(in_reply_to=msg_id, from_conversation_id=<your_id>, message=..., expect_reply=False)`.
+  - If `Expect-Reply: NO`, do **NOT** send an empty courtesy reply ("received/OK/thanks") — that wastes quota and risks ping-pong loops. However, if you hit a genuine ambiguity, missing prerequisite, or substantive blocking question, you **may** call `reply_message(in_reply_to=msg_id, from_conversation_id=<your_id>, message=..., expect_reply=True)` (while `Hop < Max-Hops`) to ask the sender directly.
+- **Batch broadcast messages (`Batch: bat_...`)**: Finish the task and call `ack_message(msg_id, note="<one-line summary of changes made>")` — the Router aggregates every receipt silently and wakes the sender only once. Call `reply_message(..., expect_reply=True)` only if blocked by a genuine clarifying question.
+- **Automated `[Batch Report]` summaries (`From: session-bus-router`)**: Present the consolidated verification results to the user and do **not** reply to `session-bus-router`.
 
 ## Security & Privacy Redlines
 

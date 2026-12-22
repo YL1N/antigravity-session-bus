@@ -1,11 +1,11 @@
 {
   "name": "session-bus",
   "displayName": "Session Bus",
-  "version": "0.3.1",
-  "description": "Cross-project conversation messaging bus for Google Antigravity: discover conversations across workspaces, inspect context, and directly wake or exchange replies with any existing session.",
+  "version": "0.4.0",
+  "description": "Cross-project conversation messaging bus for Google Antigravity: discover conversations across workspaces, directly wake any session via native agentapi, and broadcast tasks to multiple sessions with instant delivery confirmation and single consolidated receipt verification.",
   "suggestedPrompts": [
     "List active sessions across all projects and check Session Bus router status",
-    "Register an alias for a long-running maintenance conversation",
+    "Broadcast an update to multiple project sessions and verify all completion receipts",
     "Ask another project's conversation a question and collect its reply"
   ]
 }
