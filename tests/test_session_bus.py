@@ -773,7 +773,7 @@ class SessionBusTests(unittest.TestCase):
             self.assertFalse(waiter_pol["persistent"])
             self.assertEqual(waiter_pol["effective_timeout"], bus_core.DEFAULT_EPHEMERAL_WATCHER_TIMEOUT_SECONDS)
 
-            # 4) Stuck urgent notifier: silent at +10s, fires once at +45s, never duplicates, ignores expect_reply=0.
+            # 4) Stuck urgent notifier: silent at +2s, fires once at +8s, never duplicates, ignores expect_reply=0.
             bus_router.NOTIFIED_STUCK_MSG_IDS.clear()
             fired: list[tuple[str, str, str]] = []
 
@@ -783,15 +783,15 @@ class SessionBusTests(unittest.TestCase):
 
             now_dt = datetime.now(timezone.utc)
             self.assertEqual(
-                bus_router.notify_stuck_urgent_messages(conn, now_dt=now_dt + timedelta(seconds=10), notifier=_fake_notify),
+                bus_router.notify_stuck_urgent_messages(conn, now_dt=now_dt + timedelta(seconds=2), notifier=_fake_notify),
                 0,
             )
             self.assertEqual(
-                bus_router.notify_stuck_urgent_messages(conn, now_dt=now_dt + timedelta(seconds=45), notifier=_fake_notify),
+                bus_router.notify_stuck_urgent_messages(conn, now_dt=now_dt + timedelta(seconds=8), notifier=_fake_notify),
                 1,
             )
             self.assertEqual(
-                bus_router.notify_stuck_urgent_messages(conn, now_dt=now_dt + timedelta(seconds=90), notifier=_fake_notify),
+                bus_router.notify_stuck_urgent_messages(conn, now_dt=now_dt + timedelta(seconds=30), notifier=_fake_notify),
                 0,
             )
             self.assertEqual(len(fired), 1)
@@ -1265,6 +1265,65 @@ class SessionBusTests(unittest.TestCase):
             else:
                 os.environ["SESSION_BUS_DATA_DIR"] = old_env
             legacy_dir.cleanup()
+
+    def test_v041_ask_project_session_never_spawns_bus_helper_on_asleep_target(self) -> None:
+        conn = bus_core.connect_db()
+        try:
+            # Seed session title + degraded router (push_ready=False)
+            conn.execute(
+                "INSERT OR REPLACE INTO sessions (conversation_id, title, project_id, updated_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+                (CID_B, "Org AI Research", "proj-org", bus_core.utc_now_iso(), bus_core.utc_now_iso()),
+            )
+            bus_router.update_heartbeat(conn, bus_core.utc_now_iso(), "/bin/echo", "rc=-9 degraded", 0, 1, clear_error=False)
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 1) Asleep target + degraded agentapi + even force_spawn_helper=True -> MUST NOT spawn Bus Helper!
+        res = bus_mcp.handle_tool(
+            "ask_project_session",
+            {
+                "from_conversation_id": CID_A,
+                "target": CID_B,
+                "subject": "Deck 2 review",
+                "question": "Please review Slide 5 from your full project context.",
+                "force_spawn_helper": True,
+            },
+        )
+        self.assertEqual(res["mode"], "queued_target_asleep")
+        self.assertTrue(res["target_asleep"])
+        self.assertFalse(res["helper_spawned"])
+        self.assertEqual(res["target_link"], f"[Org AI Research](conversation://{CID_B})")
+        self.assertEqual(res["status"], "queued")
+
+        conn = bus_core.connect_db()
+        try:
+            # Zero new_conversation / [Bus Helper] commands queued!
+            cmd_cnt = conn.execute("SELECT COUNT(*) FROM commands").fetchone()[0]
+            self.assertEqual(cmd_cnt, 0)
+            msg = conn.execute("SELECT * FROM messages WHERE msg_id = ?", (res["msg_id"],)).fetchone()
+            self.assertEqual(msg["to_conversation_id"], CID_B)
+            self.assertEqual(msg["delivery_mode"], "auto")
+            self.assertEqual(msg["expect_reply"], 1)
+            self.assertEqual(msg["read_at"], "")
+
+            # 2) Once native agentapi recovers (push_ready=True), ask_project_session uses direct_agentapi_push (0 clicks!)
+            bus_router.update_heartbeat(conn, bus_core.utc_now_iso(), "/bin/echo", "", 1, 0, clear_error=True)
+        finally:
+            conn.close()
+
+        res_push = bus_mcp.handle_tool(
+            "ask_project_session",
+            {
+                "from_conversation_id": CID_A,
+                "target": CID_B,
+                "subject": "Follow-up after fix",
+                "question": "Second check once agentapi is healthy.",
+            },
+        )
+        self.assertEqual(res_push["mode"], "direct_agentapi_push")
+        self.assertFalse(res_push["target_asleep"])
+        self.assertFalse(res_push["helper_spawned"])
 
 
 if __name__ == "__main__":

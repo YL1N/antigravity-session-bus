@@ -2057,11 +2057,14 @@ def enqueue_message(
     if delivery_mode in ("auto", "push") and not target_listening and not push_ready:
         router_err = str((result["router_health"] or {}).get("last_error") or "").strip()
         reason = f" ({router_err})" if router_err else ""
+        target_label = result.get("to_title") or to_cid[:8]
+        result["target_link"] = f"[{target_label}](conversation://{to_cid})"
         result["delivery_warning"] = (
-            f"Target conversation has no active watcher (e.g. paused/idle) and native agentapi push is "
-            f"currently unavailable{reason}. Message is safely stored and will be injected via the "
-            "PreInvocation hook on the target's next turn (or call ask_project_session with "
-            "force_spawn_helper=True for an immediate read-only cross-project answer)."
+            f"Target conversation '{target_label}' has no active watcher (currently asleep) and native agentapi push is "
+            f"currently unavailable{reason}. Message is safely queued for the real target conversation and will be "
+            "delivered automatically once agentapi recovers or via PreInvocation hook on the target's next turn. "
+            f"If an immediate reply from the real conversation is needed, share [{target_label}](conversation://{to_cid}) "
+            "with the user to wake it once (never spawn a fake [Bus Helper] conversation)."
         )
     return result
 

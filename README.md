@@ -26,11 +26,13 @@ In Google Antigravity, each workspace/project runs its own isolated conversation
 - **100% official plugin primitives — zero CDP injection & zero idle overhead (`v0.4.0`)**:
   - Removed the legacy `v0.3.x` CDP titlebar/sidebar UI injection once Antigravity's native `agentapi` push became reliable again: **zero DOM injection**, **zero idle `wait_inbox.py` processes** during normal operation, and a startup `agentapi --help` health probe that automatically clears stale errors.
   - Human-like reply guidance: targets execute tasks directly and may ask genuine clarifying questions via `reply_message`, while empty courtesy replies ("OK/received") are suppressed to protect quota; passive FYI notes use `delivery_mode="inbox"`.
-- **Automatic fallback resilience (`v0.2.7–v0.4.0`)**:
+- **Real conversation only — zero `[Bus Helper]` imposters (`v0.4.1`)**:
+  - `ask_project_session` **always routes strictly to the real target conversation** so answers come from its full multi-turn context rather than a shallow newly-spawned `[Bus Helper]` clone.
+  - When native `agentapi` push is healthy (or the target has an active watcher), the real conversation wakes automatically in ~1s (0 clicks). If `agentapi` temporarily degrades and the target is asleep, `ask_project_session` queues directly for the real target, fires a fast (~5s) macOS notification, and returns `mode="queued_target_asleep"` with a clickable `conversation://` link.
+- **Automatic fallback resilience (`v0.2.7–v0.4.1`)**:
   1. **Primary (`auto_listen_mode="fallback"`)**: Sidecar `agentapi send-message` wakes the exact target conversation directly with zero idle listeners (`ANTIGRAVITY_AGENTAPI_EXE` aligned, startup health probe, and upfront `push_ready` / `delivery_warning` reporting).
-  2. **Scoped Daemon Watcher (`bin/wait_inbox.py`)**: Only if `agentapi` ever degrades temporarily, falls back to `IsDaemon: true` scoped watchers (`fallback` / `hubs` / per-session `set_session_listen`), with startup policy self-guard, bounded `1800s` TTL, macOS lid-sleep/wake wall-clock jump immunity, urgent stuck-reply macOS notification, and parent-anchor liveness checks.
-  3. **Project Helper (`ask_project_session`)**: If Sidecar push is unavailable, spawns a lightweight read-only helper inside the target `projectId` to read the peer transcript and reply back.
-  4. **Hook Fallback (`PreInvocation`)**: Guarantees unread messages are injected on the target's next turn.
+  2. **Scoped Daemon Watcher (`bin/wait_inbox.py`)**: Only if `agentapi` ever degrades temporarily, falls back to `IsDaemon: true` scoped watchers (`fallback` / `hubs` / per-session `set_session_listen`), with startup policy self-guard, bounded `1800s` TTL, macOS lid-sleep/wake wall-clock jump immunity, fast (~5s) urgent stuck-reply macOS notification, and parent-anchor liveness checks.
+  3. **Hook Fallback (`PreInvocation`)**: Guarantees unread messages are injected on the target's next turn.
 - **Supervised child sessions & health diagnostics (`v0.2.4–v0.2.5`)**:
   - `start_session` supports exact model IDs / shorthand tiers plus optional `parent_conversation_id` supervision so the Router pushes a fast one-time alert to the parent if a child hits a quota/API error, stops mid-run (`incomplete_stop`), or freezes in pseudo-`RUN_STATE_RUNNING` (`stalled_running`) without reporting back.
   - `get_session` surfaces transcript health flags (`incomplete_stop`, `stalled_running`, `trailing_error`, `quota_exhausted`, `fallback_recommended`) without burning a turn on the peer.
@@ -105,7 +107,7 @@ Then restart Antigravity once (so the `Session Bus Router` Sidecar starts) and r
 | `send_session_message` | Send a one-way task/notification (`delivery_mode="auto"` to wake, `"inbox"` for passive FYI) or question |
 | `broadcast_message` | Send one task/update to up to 30 sessions with ~3–5s Phase-1 delivery confirmation and a single consolidated `[Batch Report]` wakeup when all finish |
 | `get_batch_status` | Inspect live per-target delivery, `RUN_STATE_RUNNING`, completion counts, and receipt notes for a batch (0 target wakes) |
-| `ask_project_session` | Ask another project's conversation a question and guarantee an active reply |
+| `ask_project_session` | Ask another project's actual conversation a question (never spawns `[Bus Helper]` imposters; returns clickable `conversation://` link if target is asleep during `agentapi` outage) |
 | `reply_message` | Reply to an incoming `msg_id` with automatic thread continuity & hop tracking (aggregates non-blocking batch receipts silently) |
 | `check_inbox` | Read unread (or historical) messages addressed to a conversation |
 | `ack_message` | Mark a received message as handled with an optional one-line `note` recorded in batch verification reports |

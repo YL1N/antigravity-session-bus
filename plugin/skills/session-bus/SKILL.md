@@ -35,11 +35,11 @@ send_session_message(
 
 1. `list_sessions(query="<project or topic>")` -> find target `conversation_id`.
 2. Optional fast read (0 turns on target): `get_session(target="<id>", tail_messages=15)`.
-3. Direct cross-project Q&A (wakes the actual target conversation directly):
+3. Direct cross-project Q&A (always routes to the **real** target conversation — never spawns a `[Bus Helper]` imposter):
    `ask_project_session(from_conversation_id="<your Conversation ID>", target="<id or alias>", question="<clear question>")`
 4. Collect answer:
-   - Call `wait_for_reply(msg_id="<msg_id>", timeout_seconds=18)` for a fast reply.
-   - If the peer takes longer, end your turn — when the peer calls `reply_message`, the Sidecar will automatically wake this conversation directly with the answer.
+   - If `mode` is `"direct_agentapi_push"` or `"direct_watcher"`, call `wait_for_reply(msg_id="<msg_id>", timeout_seconds=18)` for a fast reply; if the peer takes longer, end your turn and the Sidecar will wake this conversation when the peer calls `reply_message`.
+   - If `mode` is `"queued_target_asleep"` (`agentapi` degraded and target currently asleep), show the user the returned clickable `target_link` (`conversation://<id>`) so they can wake the real conversation once to answer with its full context.
 
 ## 3. Broadcast a Task to Multiple Sessions & Collect One Consolidated Report (`broadcast_message`)
 

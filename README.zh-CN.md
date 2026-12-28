@@ -22,11 +22,13 @@
 - **100% 纯官方接口、零 CDP 注入、平时 0 后台进程（`v0.4.0`）**：
   - 随着 Antigravity 原生 `agentapi` 恢复稳定，彻底移除旧版 `v0.3.x` 的 CDP 标题栏/侧栏胶囊注入，回归纯官方 MCP + Sidecar + Hook 原语；Router 启动自动探测一次 `agentapi --help` 清零历史残留错误，平时 **0 个空闲 `wait_inbox.py` 进程**、重启 **0 炸醒**。
   - 更自然的协作收信协议：允许对方在遇阻或有疑问时直接反问，禁止纯“收到/OK”空客套消耗额度；只需留便条不叫醒对方时可显式指定 `delivery_mode="inbox"`。
-- **四级自动降级与休眠免疫兜底（`v0.2.7–v0.4.0`）**：
+- **严格本体直答、彻底禁用 `[Bus Helper]` 替身（`v0.4.1`）**：
+  - `ask_project_session` **永远只向目标会话本体投递**，绝不再静默新建只读几十行记录的 `[Bus Helper]` 假冒替身污染侧边栏或拉低回答质量。
+  - 原生 `agentapi` 正常（或目标监听在线）时 1 秒自动冷唤醒本体（0 点击）；若临时遇 `agentapi` 降级且目标休眠，则直接存入本体队列、5 秒内弹 macOS 通知，并向提问方返回 `mode="queued_target_asleep"` 与可一键跳转的 `conversation://` 链接。
+- **三级自动降级与休眠免疫兜底（`v0.2.7–v0.4.1`）**：
   1. **主通道（默认 `auto_listen_mode="fallback"`）**：Sidecar 通过 `agentapi send-message` 直接推送，平时无需任何会话常驻后台进程（支持 `ANTIGRAVITY_AGENTAPI_EXE` 解析、启动健康探活及前置 `push_ready` / `delivery_warning` 提示）；
-  2. **按策略作用域 Daemon 监听（`bin/wait_inbox.py`）**：仅在 `agentapi` 临时降级时自动启用 `IsDaemon: true` 精准控域监听（`fallback` / `hubs` / 单会话 `set_session_listen`），内置启动策略自检、临时等待 `1800s` TTL、macOS 休眠/合盖唤醒墙钟跳变免疫、紧急等待超时弹窗提醒及父进程锚点校验；
-  3. **跨项目临时助手（`ask_project_session`）**：无直推且无监听时，自动在目标项目生成轻量只读助手查上下文并回信；
-  4. **`PreInvocation` Hook 兜底**：未读消息在目标会话下次对话时自动注入上下文。
+  2. **按策略作用域 Daemon 监听（`bin/wait_inbox.py`）**：仅在 `agentapi` 临时降级时自动启用 `IsDaemon: true` 精准控域监听（`fallback` / `hubs` / 单会话 `set_session_listen`），内置启动策略自检、临时等待 `1800s` TTL、macOS 休眠/合盖唤醒墙钟跳变免疫、5 秒紧急等待 macOS 弹窗提醒及父进程锚点校验；
+  3. **`PreInvocation` Hook 兜底**：未读消息在目标会话下次对话时自动注入上下文。
 - **子会话快速监护与健康诊断（`v0.2.4–v0.2.5`）**：
   - `start_session` 支持指定精确模型与 `parent_conversation_id` 监护：子会话若撞上配额/API 报错、执行中途异常中断（`incomplete_stop`）或卡死在假运行态（`stalled_running`）未汇报父会话，Router 会在秒级推送一次性告警；
   - `get_session` 暴露完整健康诊断字段（`incomplete_stop`、`stalled_running`、`trailing_error`、`quota_exhausted`、`fallback_recommended`）。

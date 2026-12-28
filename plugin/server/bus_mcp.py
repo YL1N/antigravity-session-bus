@@ -340,11 +340,12 @@ TOOLS = [
     {
         "name": "ask_project_session",
         "description": (
-            "Ask a question about another project's conversation and guarantee an active answer "
-            "even if the target conversation is asleep and not listening yet. "
-            "If the target is actively listening (wait_inbox.py), delivers directly to it (~0.5s); "
-            "otherwise spawns a lightweight cross-project helper inside the target's projectId "
-            "that reads the target conversation's transcript + workspace files and calls reply_message back."
+            "Ask a question directly to another project's ACTUAL conversation so it answers with its full "
+            "accumulated context (NEVER spawns a shallow [Bus Helper] imposter conversation). "
+            "When native agentapi push is healthy or the target has an active watcher, wakes the real target "
+            "immediately (~1s). If agentapi is temporarily unavailable and the target is asleep, queues the "
+            "question cleanly for the real target and returns mode='queued_target_asleep' with a clickable "
+            "conversation:// link so the user can wake the real session once."
         ),
         "inputSchema": {
             "type": "object",
@@ -356,19 +357,13 @@ TOOLS = [
                 "subject": {"type": "string", "default": ""},
                 "model": {
                     "type": "string",
-                    "default": "flash",
-                    "description": (
-                        "Model tier ('flash', 'pro'), exact Antigravity model ID "
-                        "(e.g. 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low', "
-                        "'claude-sonnet-5-5-high', 'gemini-4-neon-high'), or shorthand alias "
-                        "('opus-5.5' / 'claude-opus-5.5' -> 'claude-opus-5-5-high', "
-                        "'opus-5.5-medium', 'opus-5.5-low', 'sonnet-5.5')."
-                    ),
+                    "default": "",
+                    "description": "Deprecated no-op (kept only for schema backwards compatibility; no helper is spawned).",
                 },
                 "force_spawn_helper": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Always spawn a helper in the target project even if target is listening.",
+                    "description": "Deprecated and disabled in v0.4.1 (imposter [Bus Helper] spawning is removed).",
                 },
             },
             "required": ["from_conversation_id", "target", "question"],
@@ -800,23 +795,28 @@ def handle_tool(name: str, args: dict) -> dict:
                 raise ValueError(f"Blocked: question appears to contain credential ({secret_hit}).")
             bus_core.sync_live_conversations(conn)
             to_cid, to_title = bus_core.resolve_target(conn, args["target"])
+            display_title = to_title or to_cid[:8]
+            target_link = f"[{display_title}](conversation://{to_cid})"
             watchers = bus_core.get_active_watchers(conn, to_cid)
             push_ready = bus_core.router_push_ready(conn)
-            if (watchers or push_ready) and not bool(args.get("force_spawn_helper", False)):
-                enq = bus_core.enqueue_message(
-                    conn,
-                    from_conversation_id=args["from_conversation_id"],
-                    to=to_cid,
-                    subject=args.get("subject", ""),
-                    message=args["question"],
-                    expect_reply=True,
-                    delivery_mode="auto",
-                )
+            enq = bus_core.enqueue_message(
+                conn,
+                from_conversation_id=args["from_conversation_id"],
+                to=to_cid,
+                subject=args.get("subject", ""),
+                message=args["question"],
+                expect_reply=True,
+                delivery_mode="auto",
+            )
+            if watchers or push_ready:
                 return {
                     "mode": "direct_watcher" if watchers else "direct_agentapi_push",
                     "msg_id": enq["msg_id"],
                     "target_conversation_id": to_cid,
-                    "target_title": to_title,
+                    "target_title": display_title,
+                    "target_link": target_link,
+                    "target_asleep": False,
+                    "helper_spawned": False,
                     "status": enq["status"],
                     "hint": (
                         "Target conversation itself is being woken directly (~1-2s). "
@@ -825,75 +825,25 @@ def handle_tool(name: str, args: dict) -> dict:
                     ),
                 }
 
-            enq = bus_core.enqueue_message(
-                conn,
-                from_conversation_id=args["from_conversation_id"],
-                to=to_cid,
-                subject=args.get("subject", ""),
-                message=args["question"],
-                expect_reply=True,
-                delivery_mode="inbox",
-            )
-            row = conn.execute("SELECT project_id, title, cwd FROM sessions WHERE conversation_id = ?", (to_cid,)).fetchone()
-            target_project_id = row["project_id"] if row else ""
-            helper_prompt = (
-                f"[SESSION-BUS CROSS-PROJECT HELPER | msg_id={enq['msg_id']}]\n"
-                f"You were spawned on behalf of conversation `{args['from_conversation_id']}` to answer "
-                f"a question about peer conversation `{to_title}` (`{to_cid}`) in this project.\n\n"
-                f"Question:\n{args['question']}\n\n"
-                f"Instructions:\n"
-                f"1. Call `session-bus_session_bus` tool `get_session(target={to_cid!r}, tail_messages=20)` "
-                f"to read the peer conversation's latest context, and inspect local workspace files read-only if needed.\n"
-                f"2. Do NOT modify any project files.\n"
-                f"3. Send your concise, evidence-backed answer back to the caller using `session-bus_session_bus` tool "
-                f"`reply_message(in_reply_to={enq['msg_id']!r}, from_conversation_id='<YOUR_CONVERSATION_ID>', "
-                f"message='<your answer>', expect_reply=False)`.\n"
-                f"4. Never include API keys, tokens, or secrets in your reply."
-            )
-            resolved_helper_model = bus_core.resolve_model_alias(args.get("model", "flash"))
-            cs_body = {
-                "title": f"[Bus Helper] Re: {to_title[:36]}",
-                "model": resolved_helper_model,
-                "tags": ["session-bus-helper"],
-                "prompt": [{"text": helper_prompt}],
-            }
-            if target_project_id:
-                cs_body["projectId"] = target_project_id
-            resp = bus_core.call_conversation_service("CreateConversation", cs_body, timeout=10.0)
-            if resp and "conversation" in resp:
-                return {
-                    "mode": "spawned_project_helper",
-                    "msg_id": enq["msg_id"],
-                    "target_conversation_id": to_cid,
-                    "target_project_id": target_project_id,
-                    "helper_conversation_id": resp["conversation"]["id"],
-                    "hint": "Helper spawned in target project. Call wait_for_reply(msg_id, timeout_seconds=18).",
-                }
-            cmd_id = "cmd_" + uuid.uuid4().hex[:12]
-            now = bus_core.utc_now_iso()
-            cmd_payload = {
-                "project_id": target_project_id,
-                "title": f"[Bus Helper] Re: {to_title[:36]}",
-                "model": args.get("model", "flash"),
-                "tags": ["session-bus-helper"],
-                "prompt": helper_prompt,
-            }
-            conn.execute(
-                """
-                INSERT INTO commands (cmd_id, cmd_type, payload_json, status, created_at, updated_at)
-                VALUES (?, 'new_conversation', ?, 'queued', ?, ?)
-                """,
-                (cmd_id, json.dumps(cmd_payload, ensure_ascii=False), now, now),
-            )
-            conn.commit()
             return {
-                "mode": "queued_project_helper",
+                "mode": "queued_target_asleep",
                 "msg_id": enq["msg_id"],
-                "cmd_id": cmd_id,
                 "target_conversation_id": to_cid,
-                "target_project_id": target_project_id,
-                "router": bus_core.get_router_health(conn),
-                "hint": "Helper creation queued for Sidecar router (~1s). Call wait_for_reply(msg_id, timeout_seconds=18).",
+                "target_title": display_title,
+                "target_link": target_link,
+                "target_asleep": True,
+                "helper_spawned": False,
+                "status": enq["status"],
+                "router": enq.get("router_health"),
+                "hint": (
+                    f"Target conversation '{display_title}' is currently asleep (no active watcher) and native "
+                    "agentapi push is temporarily unavailable. Your question has been queued directly for the "
+                    "REAL target conversation (NO [Bus Helper] imposter was spawned). Do NOT pretend to have an "
+                    "answer or spawn a replacement session: show the user the clickable link "
+                    f"{target_link} so they can wake it once (e.g. send '收件') and let the real conversation "
+                    "answer with its full context. (Once native agentapi recovers, queued messages deliver "
+                    "automatically without manual wakeups.)"
+                ),
             }
 
         raise ValueError(f"Unknown tool: {name}")
@@ -920,7 +870,7 @@ def serve() -> None:
                 result = {
                     "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "session-bus", "version": "0.4.0"},
+                    "serverInfo": {"name": "session-bus", "version": "0.4.1"},
                 }
             elif method == "ping":
                 result = {}

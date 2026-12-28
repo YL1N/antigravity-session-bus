@@ -30,8 +30,9 @@ When notifying or assigning work to multiple project conversations at once (e.g.
 2. If you only need what the peer already produced, call `get_session(target=..., tail_messages=15)` first (instant, zero extra turn on the peer).
 3. If the peer conversation itself needs to actively answer or inspect its own project:
    - Call `ask_project_session(from_conversation_id=<your_id>, target=<peer>, question=...)` (or `send_session_message(..., expect_reply=True)`).
-   - The Sidecar directly wakes that exact peer conversation via `agentapi send-message`.
-   - Call `wait_for_reply(msg_id, timeout_seconds=18)` once for a fast answer. If the peer needs more time, simply end your turn—when the peer calls `reply_message`, the Sidecar will automatically wake this conversation directly with the answer.
+   - `ask_project_session` **always routes strictly to the real target conversation** (never spawns a shallow `[Bus Helper]` imposter).
+   - If the response is `mode="direct_agentapi_push"` or `"direct_watcher"`, call `wait_for_reply(msg_id, timeout_seconds=18)` once for a fast answer; if the peer needs more time, end your turn and wait for async wakeup.
+   - If the response is `mode="queued_target_asleep"` (native `agentapi` temporarily unavailable and target has no active watcher), do **NOT** spawn a helper or guess the peer's opinion — concisely give the user the returned clickable `target_link` (`conversation://<id>`) so they can wake the real conversation once to answer with its full context.
 
 ## Handling Incoming `[SESSION-BUS MESSAGE ...]`
 
