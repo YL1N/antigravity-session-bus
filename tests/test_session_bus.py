@@ -1325,6 +1325,118 @@ class SessionBusTests(unittest.TestCase):
         self.assertFalse(res_push["target_asleep"])
         self.assertFalse(res_push["helper_spawned"])
 
+    def test_v042_requeue_recent_rc9_expect_reply_on_agentapi_recovery(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now_dt = datetime.now(timezone.utc)
+        recent_iso = (now_dt - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_iso = (now_dt - timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 1) Recent unread/undelivered expect_reply=1 rc=-9 -> MUST re-queue
+        m_recover = bus_mcp.handle_tool(
+            "send_session_message",
+            {
+                "from_conversation_id": CID_A,
+                "to": CID_B,
+                "subject": "Recent question",
+                "message": "Please answer once agentapi recovers.",
+                "expect_reply": True,
+            },
+        )["msg_id"]
+        # 2) Old (>6h) expect_reply=1 rc=-9 -> must NOT re-queue (anti-reboot-storm)
+        m_old = bus_mcp.handle_tool(
+            "send_session_message",
+            {
+                "from_conversation_id": CID_A,
+                "to": CID_C,
+                "subject": "Old question",
+                "message": "Stale question from yesterday.",
+                "expect_reply": True,
+            },
+        )["msg_id"]
+        # 3) Recent one-way expect_reply=0 rc=-9 -> must NOT re-queue (anti-reboot-storm)
+        m_oneway = bus_mcp.handle_tool(
+            "send_session_message",
+            {
+                "from_conversation_id": CID_A,
+                "to": CID_D,
+                "subject": "One-way FYI",
+                "message": "Passive update.",
+                "expect_reply": False,
+            },
+        )["msg_id"]
+        # 4) Recent expect_reply=1 with non-rc=-9 error -> must NOT re-queue
+        m_other_err = bus_mcp.handle_tool(
+            "send_session_message",
+            {
+                "from_conversation_id": CID_B,
+                "to": CID_C,
+                "subject": "Bad target",
+                "message": "Non rc=-9 error.",
+                "expect_reply": True,
+            },
+        )["msg_id"]
+        # 5) Recent expect_reply=1 rc=-9 that already got a reply -> must NOT re-queue
+        m_replied = bus_mcp.handle_tool(
+            "send_session_message",
+            {
+                "from_conversation_id": CID_B,
+                "to": CID_D,
+                "subject": "Already answered",
+                "message": "Already answered before reboot.",
+                "expect_reply": True,
+            },
+        )["msg_id"]
+
+        conn = bus_core.connect_db()
+        try:
+            conn.execute(
+                "UPDATE messages SET status='push_failed', last_error='rc=-9 (macOS SIGKILL)', created_at=? WHERE msg_id=?",
+                (recent_iso, m_recover),
+            )
+            conn.execute(
+                "UPDATE messages SET status='push_failed', last_error='rc=-9 (macOS SIGKILL)', created_at=? WHERE msg_id=?",
+                (old_iso, m_old),
+            )
+            conn.execute(
+                "UPDATE messages SET status='push_failed', last_error='agentapi rc=-9 cooldown', created_at=? WHERE msg_id=?",
+                (recent_iso, m_oneway),
+            )
+            conn.execute(
+                "UPDATE messages SET status='push_failed', last_error='rc=1 invalid target', created_at=? WHERE msg_id=?",
+                (recent_iso, m_other_err),
+            )
+            conn.execute(
+                "UPDATE messages SET status='push_failed', last_error='rc=-9 (macOS SIGKILL)', created_at=? WHERE msg_id=?",
+                (recent_iso, m_replied),
+            )
+            # Simulate an already-recorded reply (even if read_at stayed empty)
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    msg_id, thread_id, in_reply_to, from_conversation_id, to_conversation_id,
+                    body, expect_reply, status, created_at, updated_at
+                ) VALUES ('msg_rep_dummy', 'thr_x', ?, ?, ?, 'done', 0, 'delivered_hook', ?, ?)
+                """,
+                (m_replied, CID_D, CID_B, recent_iso, recent_iso),
+            )
+            conn.commit()
+
+            requeued = bus_router.requeue_rc9_push_failed(conn, now_dt=now_dt)
+            self.assertEqual(requeued, [m_recover])
+
+            rows = {
+                r["msg_id"]: (r["status"], r["last_error"])
+                for r in conn.execute("SELECT msg_id, status, last_error FROM messages").fetchall()
+            }
+            self.assertEqual(rows[m_recover], ("queued", ""))
+            self.assertEqual(rows[m_old][0], "push_failed")
+            self.assertEqual(rows[m_oneway][0], "push_failed")
+            self.assertEqual(rows[m_other_err][0], "push_failed")
+            self.assertEqual(rows[m_replied][0], "push_failed")
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

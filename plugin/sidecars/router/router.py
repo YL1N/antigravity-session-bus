@@ -35,6 +35,7 @@ MAX_BUSY_WAIT_SECONDS = 120.0
 AGENTAPI_SIGKILL_COOLDOWN_SECONDS = 600.0
 URGENT_STUCK_NOTIFY_SECONDS = 5.0
 URGENT_NOTIFY_MAX_AGE_SECONDS = 3600.0
+RC9_RECOVERY_MAX_AGE_SECONDS = 6 * 3600.0
 RUNNING = True
 BUSY_WAIT_STARTED: dict[str, float] = {}
 AGENTAPI_COOLDOWN_UNTIL = 0.0
@@ -870,6 +871,64 @@ def process_active_batches(
     return finalized
 
 
+def requeue_rc9_push_failed(
+    conn,
+    *,
+    max_age_seconds: float = RC9_RECOVERY_MAX_AGE_SECONDS,
+    limit: int = 10,
+    now_dt: datetime | None = None,
+) -> list[str]:
+    """Re-queue recent, unread, undelivered expect_reply=1 rc=-9 push_failed messages on recovery.
+
+    Strictly bounded (expect_reply=1 only, <= max_age_seconds, never already delivered/read/replied,
+    capped by `limit`) so recovering after a macOS reboot delivers live pending questions without
+    ever waking stale one-way FYI/broadcast sessions from days earlier.
+    """
+    cur_dt = now_dt or datetime.now(timezone.utc)
+    cutoff_iso = datetime.fromtimestamp(cur_dt.timestamp() - float(max_age_seconds), tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    now_iso = cur_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _op() -> list[str]:
+        rows = conn.execute(
+            """
+            SELECT m.msg_id
+            FROM messages m
+            WHERE m.status = 'push_failed'
+              AND m.delivery_mode IN ('auto', 'push')
+              AND m.expect_reply = 1
+              AND (m.read_at = '' OR m.read_at IS NULL)
+              AND (m.delivered_at = '' OR m.delivered_at IS NULL)
+              AND m.last_error LIKE '%rc=-9%'
+              AND m.created_at >= ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM messages r WHERE r.in_reply_to = m.msg_id
+              )
+            ORDER BY m.created_at ASC
+            LIMIT ?
+            """,
+            (cutoff_iso, int(limit)),
+        ).fetchall()
+        ids = [str(r["msg_id"]) for r in rows]
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"""
+                UPDATE messages
+                SET status = 'queued',
+                    last_error = '',
+                    updated_at = ?
+                WHERE msg_id IN ({placeholders})
+                """,
+                [now_iso, *ids],
+            )
+            conn.commit()
+        return ids
+
+    return bus_core.run_with_db_retry(conn, _op)
+
+
 def main() -> None:
     global AGENTAPI_COOLDOWN_UNTIL
     signal.signal(signal.SIGTERM, _handle_stop)
@@ -898,7 +957,14 @@ def main() -> None:
                     if probe_ok:
                         AGENTAPI_COOLDOWN_UNTIL = 0.0
                         update_heartbeat(conn, started_at, agentapi_label, "", 0, 0, clear_error=True)
-                        log("Startup agentapi health probe OK (rc=0); native push ready.")
+                        recovered_ids = requeue_rc9_push_failed(conn)
+                        if recovered_ids:
+                            log(
+                                f"Startup agentapi health probe OK (rc=0); re-queued {len(recovered_ids)} "
+                                f"recent rc=-9 pending question(s): {', '.join(recovered_ids)}"
+                            )
+                        else:
+                            log("Startup agentapi health probe OK (rc=0); native push ready.")
                     else:
                         if "rc=-9" in probe_err:
                             AGENTAPI_COOLDOWN_UNTIL = time.monotonic() + AGENTAPI_SIGKILL_COOLDOWN_SECONDS
