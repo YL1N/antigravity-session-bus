@@ -90,9 +90,9 @@ def probe_agentapi_health(agentapi_cmd: str | list[str]) -> tuple[bool, str]:
         return True, ""
     if proc.returncode == -9 or proc.returncode == 137:
         return False, (
-            "rc=-9 (macOS SIGKILL / Code Signature Invalid on Antigravity agentapi binary — "
-            "if Antigravity recently updated in-place, reboot macOS to clear kernel cs_blob cache; "
-            "watcher & PreInvocation hook fallback active)"
+            "rc=-9 (macOS 26.6 XNU SIGKILL / Code Signature Invalid on Antigravity 232MB language_server agentapi — "
+            "known upstream OS/binary re-exec issue that may recur minutes after reboot; do NOT repeatedly reboot macOS — "
+            "rely on watcher/PreInvocation inbox or click the target conversation link to wake it)"
         )
     err = (proc.stderr or proc.stdout or "").strip()[:240]
     return False, f"rc={proc.returncode}" + (f" | {err}" if err else "")
@@ -185,9 +185,9 @@ def push_via_agentapi(
     err = (proc.stderr or "").strip()
     if proc.returncode == -9 or proc.returncode == 137:
         detail = (
-            "rc=-9 (macOS SIGKILL / Code Signature Invalid on Antigravity agentapi binary — "
-            "if Antigravity recently updated in-place, reboot macOS to clear kernel cs_blob cache; "
-            "watcher & PreInvocation hook fallback active)"
+            "rc=-9 (macOS 26.6 XNU SIGKILL / Code Signature Invalid on Antigravity 232MB language_server agentapi — "
+            "known upstream OS/binary re-exec issue that may recur minutes after reboot; do NOT repeatedly reboot macOS — "
+            "rely on watcher/PreInvocation inbox or click the target conversation link to wake it)"
         )
         return False, detail
     detail = " | ".join(p for p in [f"rc={proc.returncode}", out[:300], err[:300]] if p)

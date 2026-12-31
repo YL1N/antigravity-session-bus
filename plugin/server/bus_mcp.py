@@ -870,7 +870,7 @@ def serve() -> None:
                 result = {
                     "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "session-bus", "version": "0.4.2"},
+                    "serverInfo": {"name": "session-bus", "version": "0.4.3"},
                 }
             elif method == "ping":
                 result = {}
