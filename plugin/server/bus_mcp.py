@@ -307,10 +307,11 @@ TOOLS = [
                     "default": "flash",
                     "description": (
                         "Model tier ('flash', 'pro'), exact Antigravity model ID "
-                        "(e.g. 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low', "
-                        "'claude-sonnet-5-5-high', 'gemini-4-neon-high'), or shorthand alias "
-                        "('opus-5.5' / 'claude-opus-5.5' -> 'claude-opus-5-5-high', "
-                        "'opus-5.5-medium', 'opus-5.5-low', 'sonnet-5.5')."
+                        "(e.g. 'claude-opus-5-6-high', 'claude-opus-5-6-xhigh', 'claude-opus-5-6-medium', "
+                        "'claude-opus-5-6-low', 'claude-opus-5-5-high', 'claude-sonnet-5-5-high', "
+                        "'gemini-4-neon-high'), or shorthand alias "
+                        "('opus' / 'opus-5.6' / 'claude-opus-5.6' -> 'claude-opus-5-6-high', "
+                        "'opus-5.6-xhigh', 'opus-5.6-medium', 'opus-5.6-low', 'opus-5.5', 'sonnet-5.5')."
                     ),
                 },
                 "parent_conversation_id": {

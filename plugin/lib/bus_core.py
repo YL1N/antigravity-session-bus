@@ -944,7 +944,22 @@ def detect_secret(text: str) -> str | None:
 
 
 MODEL_ALIASES: dict[str, str] = {
-    "opus": "claude-opus-5-5-high",
+    "opus": "claude-opus-5-6-high",
+    "opus-5.6": "claude-opus-5-6-high",
+    "opus-5-6": "claude-opus-5-6-high",
+    "claude-opus-5.6": "claude-opus-5-6-high",
+    "claude-opus-5-6": "claude-opus-5-6-high",
+    "opus-5.6-xhigh": "claude-opus-5-6-xhigh",
+    "opus-5-6-xhigh": "claude-opus-5-6-xhigh",
+    "claude-opus-5.6-xhigh": "claude-opus-5-6-xhigh",
+    "opus-5.6-high": "claude-opus-5-6-high",
+    "claude-opus-5.6-high": "claude-opus-5-6-high",
+    "opus-5.6-medium": "claude-opus-5-6-medium",
+    "opus-5-6-medium": "claude-opus-5-6-medium",
+    "claude-opus-5.6-medium": "claude-opus-5-6-medium",
+    "opus-5.6-low": "claude-opus-5-6-low",
+    "opus-5-6-low": "claude-opus-5-6-low",
+    "claude-opus-5.6-low": "claude-opus-5-6-low",
     "opus-5.5": "claude-opus-5-5-high",
     "opus-5-5": "claude-opus-5-5-high",
     "claude-opus-5.5": "claude-opus-5-5-high",

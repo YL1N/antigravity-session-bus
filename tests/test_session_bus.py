@@ -247,6 +247,15 @@ class SessionBusTests(unittest.TestCase):
             self.assertTrue(released.is_set())
 
     def test_model_alias_resolution(self) -> None:
+        self.assertEqual(bus_core.resolve_model_alias("opus"), "claude-opus-5-6-high")
+        self.assertEqual(bus_core.resolve_model_alias("opus-5.6"), "claude-opus-5-6-high")
+        self.assertEqual(bus_core.resolve_model_alias("opus-5-6"), "claude-opus-5-6-high")
+        self.assertEqual(bus_core.resolve_model_alias("claude-opus-5.6"), "claude-opus-5-6-high")
+        self.assertEqual(bus_core.resolve_model_alias("claude-opus-5-6"), "claude-opus-5-6-high")
+        self.assertEqual(bus_core.resolve_model_alias("opus-5.6-xhigh"), "claude-opus-5-6-xhigh")
+        self.assertEqual(bus_core.resolve_model_alias("opus-5.6-medium"), "claude-opus-5-6-medium")
+        self.assertEqual(bus_core.resolve_model_alias("opus-5.6-low"), "claude-opus-5-6-low")
+        self.assertEqual(bus_core.resolve_model_alias("claude-opus-5-6-high"), "claude-opus-5-6-high")
         self.assertEqual(bus_core.resolve_model_alias("opus-5.5"), "claude-opus-5-5-high")
         self.assertEqual(bus_core.resolve_model_alias("claude-opus-5.5"), "claude-opus-5-5-high")
         self.assertEqual(bus_core.resolve_model_alias("opus-5.5-medium"), "claude-opus-5-5-medium")
